@@ -2,16 +2,13 @@ import { setTimeout as delay } from "node:timers/promises";
 
 import type { Target } from "../config/schema.js";
 import type { CheckResult } from "../types/index.js";
+import { isAbortError } from "../utils/format.js";
 
 export type TargetChecker = (target: Target) => Promise<CheckResult>;
 
 export interface SchedulerCallbacks {
   onResult?: (target: Target, result: CheckResult) => void;
   onCheckError?: (target: Target, error: unknown) => void;
-}
-
-function isAbortError(error: unknown): boolean {
-  return error instanceof Error && error.name === "AbortError";
 }
 
 export class Scheduler {

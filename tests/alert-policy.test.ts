@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import type { HostTarget, HttpTarget, LogTarget } from "../src/config/schema.js";
-import { evaluateAlert, formatDuration } from "../src/monitoring/alert-policy.js";
+import { evaluateAlert, evaluateAlerts, formatDuration } from "../src/monitoring/alert-policy.js";
 import type { CheckResult, HostCheckMetadata, LogCheckMetadata, MonitorState, StateTransition } from "../src/types/index.js";
 
 function buildTarget(overrides: Partial<HttpTarget> = {}): HttpTarget {
@@ -306,6 +306,44 @@ test("evaluateAlert generates a new LOG_MATCH once cooldownSeconds has elapsed s
   assert.equal(event?.type, "LOG_MATCH");
 });
 
+test("evaluateAlert generates CHECK_ERROR instead of a false LOG_MATCH when log file reading fails with zero matches", () => {
+  const target = buildLogTarget();
+  const state = buildState({ status: "UP", consecutiveFailures: 0 });
+  const result = buildLogResult({
+    success: false,
+    error: "log file not found",
+    checkedAt: at(60),
+    metadata: { matchCount: 0 },
+  });
+
+  const event = evaluateAlert(target, state, undefined, result, at(60));
+
+  assert.equal(event?.type, "CHECK_ERROR");
+  assert.match(event?.message ?? "", /log file not found/);
+});
+
+test("evaluateAlert generates CHECK_ERROR instead of a false HOST_THRESHOLD when Node Exporter is unreachable", () => {
+  const target = buildHostTarget();
+  const state = buildState({ status: "DOWN", lastError: "connection refused" });
+  const transition: StateTransition = {
+    targetId: "target-1",
+    previousStatus: "UP",
+    newStatus: "DOWN",
+    occurredAt: at(60),
+  };
+  const result = buildHostResult({
+    success: false,
+    error: "connection refused",
+    checkedAt: at(60),
+    metadata: {},
+  });
+
+  const event = evaluateAlert(target, state, transition, result, at(60));
+
+  assert.equal(event?.type, "CHECK_ERROR");
+  assert.match(event?.message ?? "", /connection refused/);
+});
+
 test("evaluateAlert generates a HOST_THRESHOLD event immediately on UP -> DOWN transition, ignoring cooldown", () => {
   const target = buildHostTarget({ cooldownSeconds: 900 });
   const state = buildState({ status: "DOWN", lastAlertAt: at(0) });
@@ -365,4 +403,109 @@ test("evaluateAlert sends a host threshold reminder once cooldownSeconds has ela
   const event = evaluateAlert(target, state, undefined, result, at(900));
 
   assert.equal(event?.type, "HOST_THRESHOLD");
+});
+
+test("evaluateAlerts emits CHECK_ERROR for monitoring execution failures and respects cooldown", () => {
+  const target = buildLogTarget({ cooldownSeconds: 900 });
+  const firstState = buildState({ status: "UP", checkError: "permission denied reading log file", checkErrorSince: at(60) });
+  const errorResult = buildLogResult({
+    success: false,
+    isCheckError: true,
+    error: "permission denied reading log file",
+    checkedAt: at(60),
+    metadata: { matchCount: 0 },
+  });
+
+  const firstEvents = evaluateAlerts(target, firstState, undefined, errorResult, at(60));
+  assert.equal(firstEvents.length, 1);
+  assert.equal(firstEvents[0].type, "CHECK_ERROR");
+  assert.match(firstEvents[0].message, /permission denied/);
+
+  const alertedState = buildState({
+    ...firstState,
+    checkErrorAlerted: true,
+    lastCheckErrorAlertAt: at(60),
+  });
+  const suppressedEvents = evaluateAlerts(target, alertedState, undefined, errorResult, at(300));
+  assert.equal(suppressedEvents.length, 0);
+
+  const reminderEvents = evaluateAlerts(target, alertedState, undefined, errorResult, at(960));
+  assert.equal(reminderEvents.length, 1);
+  assert.equal(reminderEvents[0].type, "CHECK_ERROR");
+});
+
+test("evaluateAlerts emits CHECK_RECOVERED when a check error resolves, even alongside a LOG_MATCH", () => {
+  const target = buildLogTarget();
+  const state = buildState({
+    status: "UP",
+    checkError: undefined,
+    checkErrorRecoveryPending: true,
+    checkErrorRecoveredDurationMs: 120_000,
+  });
+  const result = buildLogResult({
+    success: false,
+    checkedAt: at(180),
+    metadata: { matchCount: 1, matchedPattern: "ERROR", matchedLine: "ERROR recovered with match" },
+  });
+
+  const events = evaluateAlerts(target, state, undefined, result, at(180));
+
+  assert.deepEqual(
+    events.map((event) => event.type),
+    ["CHECK_RECOVERED", "LOG_MATCH"]
+  );
+  assert.match(events[0].message, /2m 0s/);
+});
+
+test("evaluateAlert does not emit a false DOWN or HOST_THRESHOLD reminder on a successful partial-recovery check", () => {
+  const httpTarget = buildTarget({ cooldownSeconds: 900, recoveryThreshold: 2 });
+  const hostTarget = buildHostTarget({ cooldownSeconds: 900, recoveryThreshold: 2 });
+  const state = buildState({
+    status: "DOWN",
+    consecutiveFailures: 0,
+    consecutiveSuccesses: 1,
+    lastAlertAt: at(0),
+  });
+
+  const httpEvent = evaluateAlert(httpTarget, state, undefined, buildResult({ success: true, checkedAt: at(1000) }), at(1000));
+  const hostEvent = evaluateAlert(
+    hostTarget,
+    state,
+    undefined,
+    buildHostResult({ success: true, checkedAt: at(1000), metadata: { cpuPercent: 12, memoryPercent: 30, diskPercent: 40 } }),
+    at(1000)
+  );
+
+  assert.equal(httpEvent, undefined);
+  assert.equal(hostEvent, undefined);
+});
+
+test("evaluateAlert merges accumulated cooldown log matches with new matches when cooldown expires", () => {
+  const target = buildLogTarget({ cooldownSeconds: 900 });
+  const state = buildState({
+    status: "UP",
+    lastAlertAt: at(0),
+    pendingLogSummary: {
+      totalMatches: 4,
+      patternCounts: { ERROR: 4 },
+      sampleLine: "ERROR first suppressed",
+      firstMatchedAt: at(60),
+      lastMatchedAt: at(300),
+    },
+  });
+  const result = buildLogResult({
+    success: false,
+    checkedAt: at(900),
+    metadata: { matchCount: 2, matchedPattern: "FATAL", matchedLine: "FATAL fresh", patternCounts: { FATAL: 2 } },
+  });
+
+  const event = evaluateAlert(target, state, undefined, result, at(900));
+
+  assert.equal(event?.type, "LOG_MATCH");
+  if (event?.type === "LOG_MATCH") {
+    assert.equal(event.metadata.isCooldownSummary, true);
+    assert.equal(event.metadata.matchCount, 6);
+    assert.deepEqual(event.metadata.patternCounts, { ERROR: 4, FATAL: 2 });
+    assert.equal(event.metadata.matchedLine, "ERROR first suppressed");
+  }
 });

@@ -6,11 +6,19 @@ import { loadTargetsConfig } from "./config/loader.js";
 import type { MonitoraConfig, Target } from "./config/schema.js";
 import { startDiscordBot } from "./discord/bot.js";
 import { sendAlertToDiscord } from "./discord/notifier.js";
-import { evaluateAlert } from "./monitoring/alert-policy.js";
+import { AlertDeliveryService } from "./monitoring/alert-delivery.js";
+import {
+  buildCooldownLogSummaryEvent,
+  buildLogMatchEvent,
+  evaluateAlerts,
+  shouldDeferLogMatch,
+} from "./monitoring/alert-policy.js";
 import { createDispatcher } from "./monitoring/dispatch.js";
 import { Scheduler } from "./monitoring/scheduler.js";
-import { StateStore } from "./monitoring/state-store.js";
-import type { AlertEvent, CheckResult } from "./types/index.js";
+import { isCheckExecutionError, StateStore } from "./monitoring/state-store.js";
+import type { AlertEvent, CheckResult, LogCheckMetadata } from "./types/index.js";
+
+const RETRY_POLL_INTERVAL_MS = 5_000;
 
 export function resolveMonitorName(env: NodeJS.ProcessEnv): string {
   return env.MONITOR_NAME || "Monitora";
@@ -33,49 +41,100 @@ function handleCheckError(target: Target, error: unknown): void {
   console.error(`check failed for target "${target.id}": ${getErrorMessage(error)}`);
 }
 
-async function deliverAlert(stateStore: StateStore, target: Target, event: AlertEvent): Promise<void> {
-  stateStore.recordAlertSent(target.id, event.occurredAt);
-
-  try {
-    const result = await sendAlertToDiscord(target, event);
-    if (!result.success) {
-      console.error(`failed to deliver alert for target "${target.id}": ${result.error}`);
-    }
-  } catch (error) {
-    console.error(`unexpected error delivering alert for target "${target.id}": ${getErrorMessage(error)}`);
+function resolveLogMatchEvent(
+  stateStore: StateStore,
+  alertDelivery: AlertDeliveryService,
+  target: Target,
+  result: CheckResult<LogCheckMetadata>,
+  now: Date
+): AlertEvent | undefined {
+  const state = stateStore.getState(target.id);
+  if (!state) {
+    return undefined;
   }
+
+  const hasCurrentMatch = !result.success && result.metadata.matchCount > 0;
+  const deferLogMatch = shouldDeferLogMatch(
+    target,
+    state,
+    alertDelivery.hasActiveOrPending(target.id, "LOG_MATCH"),
+    now
+  );
+
+  if (deferLogMatch) {
+    if (hasCurrentMatch) {
+      stateStore.accumulateLogMatches(target.id, result.metadata, result.checkedAt);
+    }
+    return undefined;
+  }
+
+  if (state.pendingLogSummary) {
+    if (hasCurrentMatch) {
+      stateStore.accumulateLogMatches(target.id, result.metadata, result.checkedAt);
+    }
+    const summary = stateStore.takePendingLogSummary(target.id);
+    return summary ? buildCooldownLogSummaryEvent(target, summary, now) : undefined;
+  }
+
+  if (hasCurrentMatch) {
+    return buildLogMatchEvent(target, result.metadata, now);
+  }
+
+  return undefined;
 }
 
-function handleCheckResult(stateStore: StateStore, target: Target, result: CheckResult): void {
+export function processCheckResult(
+  stateStore: StateStore,
+  alertDelivery: AlertDeliveryService,
+  targetsById: Map<string, Target>,
+  target: Target,
+  result: CheckResult,
+  now: Date = new Date()
+): void {
   const transition = stateStore.recordCheckResult(target, result);
   const state = stateStore.getState(target.id);
   if (!state) {
     return;
   }
 
-  const alertEvent = evaluateAlert(target, state, transition, result, new Date());
-  if (!alertEvent) {
-    return;
+  const events: AlertEvent[] = [];
+
+  if (target.type === "log" && !isCheckExecutionError(target, result)) {
+    for (const event of evaluateAlerts(target, state, transition, result, now)) {
+      if (event.type !== "LOG_MATCH") {
+        events.push(event);
+      }
+    }
+    const logEvent = resolveLogMatchEvent(
+      stateStore,
+      alertDelivery,
+      target,
+      result as CheckResult<LogCheckMetadata>,
+      now
+    );
+    if (logEvent) {
+      events.push(logEvent);
+    }
+  } else {
+    events.push(...evaluateAlerts(target, state, transition, result, now));
   }
 
-  void deliverAlert(stateStore, target, alertEvent);
+  for (const event of events) {
+    if (event.type === "CHECK_RECOVERED") {
+      stateStore.clearCheckErrorRecoveryPending(target.id);
+    }
+    void alertDelivery.deliver(target, event).catch((error) => {
+      console.error(`unexpected alert delivery error for target "${target.id}": ${getErrorMessage(error)}`);
+    });
+  }
+
+  void alertDelivery.retryDueDeliveries(targetsById).catch((error) => {
+    console.error(`unexpected error retrying pending alerts: ${getErrorMessage(error)}`);
+  });
 }
 
 function keepProcessAlive(): NodeJS.Timeout {
   return setInterval(() => {}, 2_147_483_647);
-}
-
-async function shutdown(
-  scheduler: Scheduler,
-  keepAliveHandle: NodeJS.Timeout,
-  discordClient: Client | undefined,
-  signal: NodeJS.Signals
-): Promise<void> {
-  console.log(`received ${signal}, shutting down`);
-  clearInterval(keepAliveHandle);
-  await scheduler.stop();
-  discordClient?.destroy();
-  process.exit(0);
 }
 
 async function maybeStartDiscordBot(
@@ -113,20 +172,47 @@ async function startMonitoring(monitorName: string, config: MonitoraConfig): Pro
   console.log(`loaded ${config.targets.length} target(s), ${enabledCount} enabled`);
 
   const stateStore = new StateStore();
+  const targetsById = new Map<string, Target>(config.targets.map((target) => [target.id, target]));
+  const alertDelivery = new AlertDeliveryService(sendAlertToDiscord, stateStore, {
+    onError: (targetId, message) => {
+      console.error(`alert delivery error for target "${targetId}": ${message}`);
+    },
+  });
   const checkTarget = createDispatcher();
 
   const scheduler = new Scheduler(config.targets, checkTarget, {
-    onResult: (target, result) => handleCheckResult(stateStore, target, result),
+    onResult: (target, result) => processCheckResult(stateStore, alertDelivery, targetsById, target, result),
     onCheckError: handleCheckError,
   });
 
-  scheduler.start();
-
   const keepAliveHandle = keepProcessAlive();
-  const discordClient = await maybeStartDiscordBot(monitorName, config, stateStore);
+  const retryTimer = setInterval(() => {
+    void alertDelivery.retryDueDeliveries(targetsById).catch((error) => {
+      console.error(`unexpected error retrying pending alerts: ${getErrorMessage(error)}`);
+    });
+  }, RETRY_POLL_INTERVAL_MS);
+  let discordClient: Client | undefined;
+  let isShuttingDown = false;
 
-  process.on("SIGTERM", () => void shutdown(scheduler, keepAliveHandle, discordClient, "SIGTERM"));
-  process.on("SIGINT", () => void shutdown(scheduler, keepAliveHandle, discordClient, "SIGINT"));
+  const shutdown = async (signal: NodeJS.Signals): Promise<void> => {
+    if (isShuttingDown) {
+      return;
+    }
+    isShuttingDown = true;
+    console.log(`received ${signal}, shutting down`);
+    clearInterval(retryTimer);
+    clearInterval(keepAliveHandle);
+    await scheduler.stop();
+    await alertDelivery.stop();
+    await discordClient?.destroy();
+    process.exit(0);
+  };
+
+  process.on("SIGTERM", () => void shutdown("SIGTERM"));
+  process.on("SIGINT", () => void shutdown("SIGINT"));
+
+  scheduler.start();
+  discordClient = await maybeStartDiscordBot(monitorName, config, stateStore);
 }
 
 async function main(): Promise<void> {

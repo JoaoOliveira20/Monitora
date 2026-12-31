@@ -1,5 +1,14 @@
 import type { Target } from "../config/schema.js";
-import type { CheckResult, MonitorState, StateTransition, TargetStatus } from "../types/index.js";
+import type {
+  AlertEventType,
+  CheckResult,
+  HostCheckMetadata,
+  LogCheckMetadata,
+  MonitorState,
+  PendingLogSummary,
+  StateTransition,
+  TargetStatus,
+} from "../types/index.js";
 
 function createInitialState(targetId: string): MonitorState {
   return {
@@ -8,6 +17,55 @@ function createInitialState(targetId: string): MonitorState {
     consecutiveFailures: 0,
     consecutiveSuccesses: 0,
   };
+}
+
+function hasAnyHostMetric(metadata: HostCheckMetadata | undefined): boolean {
+  if (!metadata) {
+    return false;
+  }
+  return (
+    metadata.cpuPercent !== undefined ||
+    metadata.memoryPercent !== undefined ||
+    metadata.diskPercent !== undefined
+  );
+}
+
+export function isCheckExecutionError(target: Target, result: CheckResult): boolean {
+  if (result.isCheckError) {
+    return true;
+  }
+  if (result.success) {
+    return false;
+  }
+  if (target.type === "log") {
+    const metadata = result.metadata as LogCheckMetadata | undefined;
+    return metadata?.matchCount === 0;
+  }
+  if (target.type === "host") {
+    const metadata = result.metadata as HostCheckMetadata | undefined;
+    return !hasAnyHostMetric(metadata);
+  }
+  return false;
+}
+
+export function mergeLogPatternCounts(
+  existing: Record<string, number>,
+  incoming: LogCheckMetadata
+): Record<string, number> {
+  const merged: Record<string, number> = { ...existing };
+
+  if (incoming.patternCounts) {
+    for (const [pattern, count] of Object.entries(incoming.patternCounts)) {
+      merged[pattern] = (merged[pattern] ?? 0) + count;
+    }
+    return merged;
+  }
+
+  if (incoming.matchedPattern && incoming.matchCount > 0) {
+    merged[incoming.matchedPattern] = (merged[incoming.matchedPattern] ?? 0) + incoming.matchCount;
+  }
+
+  return merged;
 }
 
 function resolveNextStatus(
@@ -42,16 +100,106 @@ export class StateStore {
     return [...this.states.values()];
   }
 
-  recordAlertSent(targetId: string, sentAt: Date): void {
+  recordAlertSent(targetId: string, sentAt: Date, eventType?: AlertEventType): void {
     const state = this.states.get(targetId);
     if (!state) {
       return;
     }
+
+    if (eventType === "CHECK_ERROR") {
+      if (state.checkError === undefined) {
+        return;
+      }
+      this.states.set(targetId, {
+        ...state,
+        checkErrorAlerted: true,
+        lastCheckErrorAlertAt: sentAt,
+      });
+      return;
+    }
+
+    if (eventType === "CHECK_RECOVERED") {
+      this.states.set(targetId, {
+        ...state,
+        checkErrorAlerted: false,
+        checkErrorRecoveryPending: false,
+        checkErrorRecoveredDurationMs: undefined,
+      });
+      return;
+    }
+
+    if (eventType === "RECOVERED") {
+      return;
+    }
+
     this.states.set(targetId, { ...state, lastAlertAt: sentAt });
+  }
+
+  clearCheckErrorRecoveryPending(targetId: string): void {
+    const state = this.states.get(targetId);
+    if (!state || !state.checkErrorRecoveryPending) {
+      return;
+    }
+    this.states.set(targetId, {
+      ...state,
+      checkErrorRecoveryPending: false,
+      checkErrorRecoveredDurationMs: undefined,
+    });
+  }
+
+  accumulateLogMatches(targetId: string, metadata: LogCheckMetadata, matchedAt: Date): void {
+    if (metadata.matchCount <= 0) {
+      return;
+    }
+
+    const state = this.states.get(targetId) ?? createInitialState(targetId);
+    const existing = state.pendingLogSummary;
+
+    const updatedSummary: PendingLogSummary = {
+      totalMatches: (existing?.totalMatches ?? 0) + metadata.matchCount,
+      patternCounts: mergeLogPatternCounts(existing?.patternCounts ?? {}, metadata),
+      sampleLine: existing?.sampleLine ?? metadata.matchedLine,
+      firstMatchedAt: existing?.firstMatchedAt ?? matchedAt,
+      lastMatchedAt: matchedAt,
+    };
+
+    this.states.set(targetId, { ...state, pendingLogSummary: updatedSummary });
+  }
+
+  takePendingLogSummary(targetId: string): PendingLogSummary | undefined {
+    const state = this.states.get(targetId);
+    if (!state || !state.pendingLogSummary) {
+      return undefined;
+    }
+
+    const summary = state.pendingLogSummary;
+    this.states.set(targetId, { ...state, pendingLogSummary: undefined });
+    return summary;
   }
 
   recordCheckResult(target: Target, result: CheckResult): StateTransition | undefined {
     const previous = this.states.get(target.id) ?? createInitialState(target.id);
+
+    if (isCheckExecutionError(target, result)) {
+      const next: MonitorState = {
+        ...previous,
+        lastCheckedAt: result.checkedAt,
+        lastLatencyMs: result.durationMs,
+        checkError: result.error ?? "monitoring check failed",
+        checkErrorSince: previous.checkErrorSince ?? result.checkedAt,
+        checkErrorRecoveryPending: false,
+        checkErrorRecoveredDurationMs: undefined,
+      };
+      this.states.set(target.id, next);
+      return undefined;
+    }
+
+    const recoveredFromAlertedCheckError = previous.checkError !== undefined && previous.checkErrorAlerted === true;
+    const checkErrorRecoveredDurationMs =
+      recoveredFromAlertedCheckError && previous.checkErrorSince
+        ? Math.max(0, result.checkedAt.getTime() - previous.checkErrorSince.getTime())
+        : undefined;
+
     const previousStatus = previous.status;
 
     const consecutiveSuccesses = result.success ? previous.consecutiveSuccesses + 1 : 0;
@@ -60,20 +208,28 @@ export class StateStore {
     const nextStatus = resolveNextStatus(previousStatus, consecutiveFailures, consecutiveSuccesses, target);
 
     const ongoingFirstFailureAt = previous.firstFailureAt ?? (result.success ? undefined : result.checkedAt);
+    const shouldClearFailure = result.success && nextStatus === "UP";
 
     const next: MonitorState = {
       targetId: target.id,
       status: nextStatus,
       consecutiveFailures,
       consecutiveSuccesses,
-      firstFailureAt: nextStatus === "UP" ? undefined : ongoingFirstFailureAt,
+      firstFailureAt: shouldClearFailure ? undefined : ongoingFirstFailureAt,
       lastCheckedAt: result.checkedAt,
       lastSuccessAt: result.success ? result.checkedAt : previous.lastSuccessAt,
       lastFailureAt: result.success ? previous.lastFailureAt : result.checkedAt,
       lastLatencyMs: result.durationMs,
-      lastError: result.success ? undefined : result.error,
+      lastError: shouldClearFailure ? undefined : result.success ? previous.lastError : result.error,
       lastAlertAt: previous.lastAlertAt,
       lastMetadata: result.metadata,
+      checkError: undefined,
+      checkErrorSince: undefined,
+      checkErrorAlerted: false,
+      lastCheckErrorAlertAt: previous.lastCheckErrorAlertAt,
+      checkErrorRecoveryPending: recoveredFromAlertedCheckError,
+      checkErrorRecoveredDurationMs,
+      pendingLogSummary: previous.pendingLogSummary,
     };
 
     this.states.set(target.id, next);
@@ -90,7 +246,7 @@ export class StateStore {
     };
 
     if (previousStatus === "DOWN" && nextStatus === "UP" && previous.firstFailureAt) {
-      transition.downtimeMs = result.checkedAt.getTime() - previous.firstFailureAt.getTime();
+      transition.downtimeMs = Math.max(0, result.checkedAt.getTime() - previous.firstFailureAt.getTime());
     }
 
     return transition;

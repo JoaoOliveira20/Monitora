@@ -40,7 +40,9 @@ async function performRequest(
       redirect: "manual",
       signal: controller.signal,
     });
-    return { statusCode: response.status };
+    const statusCode = response.status;
+    await response.body?.cancel();
+    return { statusCode };
   } catch (error) {
     return { failureReason: describeFetchFailure(error, target.timeoutMs) };
   } finally {
@@ -59,6 +61,7 @@ export async function checkHttpTarget(target: HttpTarget): Promise<HttpCheckResu
     return {
       targetId: target.id,
       success: false,
+      isCheckError: true,
       checkedAt,
       durationMs: Math.round(performance.now() - startedAt),
       error: error instanceof Error ? error.message : String(error),

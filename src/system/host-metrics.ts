@@ -92,9 +92,15 @@ export class HostMonitor {
     const checkedAt = new Date();
     const startedAt = performance.now();
 
-    const buildResult = (success: boolean, error: string | undefined, metadata: HostCheckMetadata): HostCheckResult => ({
+    const buildResult = (
+      success: boolean,
+      error: string | undefined,
+      metadata: HostCheckMetadata,
+      isCheckError?: boolean
+    ): HostCheckResult => ({
       targetId: target.id,
       success,
+      isCheckError,
       checkedAt,
       durationMs: Math.round(performance.now() - startedAt),
       error,
@@ -103,7 +109,7 @@ export class HostMonitor {
 
     const fetchResult = await this.fetchMetrics(target);
     if (fetchResult.failureReason !== undefined) {
-      return buildResult(false, fetchResult.failureReason, {});
+      return buildResult(false, fetchResult.failureReason, {}, true);
     }
 
     const samples = parsePrometheusText(fetchResult.text);
@@ -145,8 +151,12 @@ export class HostMonitor {
     const timeoutHandle = setTimeout(() => controller.abort(), target.timeoutMs);
 
     try {
-      const response = await fetch(target.metricsUrl, { signal: controller.signal });
+      const response = await fetch(target.metricsUrl, {
+        redirect: "manual",
+        signal: controller.signal,
+      });
       if (!response.ok) {
+        await response.body?.cancel();
         return { failureReason: `unexpected HTTP status ${response.status}` };
       }
       return { text: await response.text() };

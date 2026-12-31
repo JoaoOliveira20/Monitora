@@ -274,12 +274,16 @@ test("parseMonitoraConfig rejects a host threshold above 100 percent", () => {
             name: "Application Host",
             type: "host",
             enabled: true,
+            metricsUrl: "http://node-exporter:9100/metrics",
             cpuThresholdPercent: 500,
             discordWebhookEnv: "DISCORD_WEBHOOK_MAIN",
           },
         ],
       }),
-    ConfigValidationError
+    (error: unknown) =>
+      error instanceof ConfigValidationError &&
+      /cpuThresholdPercent/.test(error.message) &&
+      /less than or equal to 100/.test(error.message)
   );
 });
 

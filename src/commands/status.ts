@@ -1,9 +1,13 @@
 import type { Target } from "../config/schema.js";
-import { formatDuration } from "../monitoring/alert-policy.js";
 import type { StateStore } from "../monitoring/state-store.js";
 import type { HostCheckMetadata, MonitorState, TargetStatus } from "../types/index.js";
+import { formatDuration } from "../utils/format.js";
 
-function statusEmoji(status: TargetStatus | undefined): string {
+function statusEmoji(state: MonitorState | undefined): string {
+  if (state?.checkError) {
+    return "⚠️";
+  }
+  const status: TargetStatus | undefined = state?.status;
   if (status === "UP") {
     return "🟢";
   }
@@ -14,6 +18,10 @@ function statusEmoji(status: TargetStatus | undefined): string {
 }
 
 function formatCheckLine(state: MonitorState | undefined, now: Date): string {
+  if (state?.checkError) {
+    return `CHECK ERROR · ${state.checkError}`;
+  }
+
   if (!state || state.status === "UNKNOWN") {
     return "UNKNOWN · waiting for first check";
   }
@@ -31,6 +39,10 @@ function formatCheckLine(state: MonitorState | undefined, now: Date): string {
 }
 
 function formatHostLine(state: MonitorState | undefined): string {
+  if (state?.checkError) {
+    return `CHECK ERROR · ${state.checkError}`;
+  }
+
   if (!state || state.status === "UNKNOWN") {
     return "UNKNOWN · waiting for first check";
   }
@@ -65,7 +77,7 @@ export function buildStatusResponse(
 
   const lines = enabledTargets.map((target) => {
     const state = stateStore.getState(target.id);
-    const emoji = statusEmoji(state?.status);
+    const emoji = statusEmoji(state);
     const detail = target.type === "host" ? formatHostLine(state) : formatCheckLine(state, now);
     return `${emoji} ${target.name}\n${detail}`;
   });
