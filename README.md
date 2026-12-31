@@ -150,25 +150,44 @@ Full architectural details and rationale live in [`docs/ARCHITECTURE.md`](docs/A
 
 ## Installation and execution
 
-### 1. Clone and prepare local configuration
+### Quick Start (Recommended — Guided Setup)
+
+The fastest way to start locally on **Windows, macOS, or Linux** (requires Node.js `>= 22.13.0`):
 
 ```bash
 git clone https://github.com/JoaoOliveira20/Monitora.git
 cd Monitora
-
-cp .env.example .env
-cp config/targets.example.json config/targets.json
+npm ci
+npm run setup
+npm run dev
 ```
 
-Edit `.env` with your credentials and `config/targets.json` to enable your desired targets. Neither file is committed to Git.
+What `npm run setup` does for you automatically:
 
-### 2. Run with Docker Compose
+- Creates (or safely updates) your local `.env` and `config/targets.json` without overwriting existing secrets or targets unless you ask it to.
+- Walks you through setting the status page port (`3000`), alert channel (Discord Webhook, Telegram, both, or skip for later), optional Discord Bot, and your first website (HTTP + SSL).
+- Optionally sends a live test notification to Discord to confirm your webhook works right away.
+- `npm run dev` and `npm start` automatically load `.env` via Node's built-in `--env-file-if-exists=.env` flag.
 
-```bash
-docker compose build
-docker compose up -d
-docker compose logs -f monitor
-```
+Once started, open `http://127.0.0.1:3000` in your browser to view the live status page.
+
+---
+
+### Option B — Run with Docker Compose
+
+1. Create your local configuration files (either run `npm run setup` if Node.js is installed, or copy the templates manually):
+   ```bash
+   cp .env.example .env
+   cp config/targets.example.json config/targets.json
+   ```
+   Edit `.env` with your credentials and `config/targets.json` to enable your desired targets. Neither file is committed to Git.
+
+2. Build and start the containers:
+   ```bash
+   docker compose build
+   docker compose up -d
+   docker compose logs -f monitor
+   ```
 
 By default, Docker Compose:
 
@@ -184,24 +203,16 @@ docker build --target production -t monitora:latest .
 
 See [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) for a full Linux VPS + reverse proxy + HTTPS deployment guide.
 
-### 3. Run locally without Docker
+### Validation and production build (local)
 
 ```bash
-npm ci
 npm run typecheck
 npm test
 npm run build
+npm start        # runs compiled dist/index.js and auto-loads .env
 ```
 
-Set your variables in `.env` (for example, `DISCORD_WEBHOOK_MAIN` and `HTTP_PORT=3000`), then start using Node's built-in `--env-file=.env` flag (works on Windows PowerShell, macOS, and Linux):
-
-```bash
-npx tsx --env-file=.env watch src/index.ts   # development watch mode
-# or
-node --env-file=.env dist/index.js           # compiled production build
-```
-
-Detailed installation instructions (including Windows PowerShell commands and read-only host log volume mounts) are in [`docs/INSTALLATION.md`](docs/INSTALLATION.md).
+Detailed installation instructions (including Windows PowerShell tips and read-only host log volume mounts) are in [`docs/INSTALLATION.md`](docs/INSTALLATION.md).
 
 ---
 

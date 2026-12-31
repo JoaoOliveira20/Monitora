@@ -7,9 +7,10 @@
     "node": ">=22.13.0"
   },
   "scripts": {
-    "dev": "tsx watch src/index.ts",
+    "setup": "tsx src/cli/setup.ts",
+    "dev": "tsx --env-file-if-exists=.env watch src/index.ts",
     "build": "tsc -p tsconfig.build.json",
-    "start": "node dist/index.js",
+    "start": "node --env-file-if-exists=.env dist/index.js",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "test": "tsx --test \"tests/**/*.test.ts\""
   },

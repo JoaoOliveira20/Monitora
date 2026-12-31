@@ -30,7 +30,20 @@ cd Monitora
 
 ## 2. Create Local Configuration Files
 
-Monitora separates public templates from local, installation-specific files. Both local files are git-ignored:
+Monitora separates public templates from local, installation-specific files. Both local files are git-ignored.
+
+### Option 1 — Guided Setup Wizard (Easiest)
+
+If you have Node.js installed, run the interactive setup wizard (works on Windows, macOS, and Linux):
+
+```bash
+npm ci
+npm run setup
+```
+
+The wizard creates or safely updates `.env` and `config/targets.json`, validates your Discord/Telegram credentials, configures your first HTTP + SSL target, and optionally sends a test alert to Discord.
+
+### Option 2 — Manual Copy (Docker-only / No host Node.js)
 
 **macOS / Linux (bash/zsh):**
 
@@ -46,11 +59,7 @@ Copy-Item .env.example .env
 Copy-Item config\targets.example.json config\targets.json
 ```
 
-Next, do three quick edits:
-
-1. Open `.env`, set `HTTP_PORT=3000` (if you want the local status page), and paste your `DISCORD_WEBHOOK_MAIN` URL (or Telegram credentials).
-2. Open `config/targets.json` and change `"enabled": false` to `"enabled": true` on at least one target (for example, `example-website`).
-3. Need help finding your Discord Webhook URL, Bot Token, or Telegram Chat ID? Follow the click-by-click walkthrough in [`CONFIGURATION.md#alert-channel-setup-step-by-step`](CONFIGURATION.md#alert-channel-setup-step-by-step).
+Then edit `.env` (`HTTP_PORT=3000` + `DISCORD_WEBHOOK_MAIN` or Telegram credentials) and enable at least one target in `config/targets.json`. Need click-by-click instructions to obtain Discord/Telegram credentials? See [`CONFIGURATION.md#alert-channel-setup-step-by-step`](CONFIGURATION.md#alert-channel-setup-step-by-step).
 
 > Never commit `.env` or `config/targets.json` to version control.
 
@@ -93,31 +102,30 @@ Then set `"path": "/var/log/monitored/my-app/app.log"` in `config/targets.json`.
 
 ## 4. Run Locally Without Docker
 
-Install dependencies cleanly from the lockfile:
+Install dependencies cleanly from the lockfile and run the guided setup (if you have not done so yet):
 
 ```bash
 npm ci
+npm run setup
 ```
 
-Outside Docker Compose, Monitora does not parse `.env` automatically — use Node.js's built-in `--env-file=.env` flag (works identically on **Windows PowerShell**, **macOS**, and **Linux** without extra packages):
+Start Monitora in development or production mode — both scripts automatically load `.env` via Node.js's built-in `--env-file-if-exists=.env` flag (works identically on **Windows PowerShell**, **macOS**, and **Linux**):
 
 ```bash
 # Development mode (auto-reloads on code edits and loads .env)
-npx tsx --env-file=.env watch src/index.ts
+npm run dev
 
 # Production build and execution (loads .env)
 npm run build
-node --env-file=.env dist/index.js
+npm start
 ```
-
-> If you prefer setting environment variables manually in your terminal instead of using `--env-file=.env`, `npm run dev` and `npm start` also work directly.
 
 When running outside Docker:
 
 - The default SQLite database path is `data/monitora.db` (created automatically with parent directories).
 - The HTTP status server is disabled unless `HTTP_PORT` is set in `.env` or the shell (for example, `HTTP_PORT=3000`). It binds to `127.0.0.1` by default.
 - Host targets require a reachable Prometheus Node Exporter endpoint (such as `http://127.0.0.1:9100/metrics`).
-- On Windows, remember to run the commands from the repository root folder so relative paths like `config/targets.json` and `data/monitora.db` resolve properly.
+- On Windows, run commands from the repository root folder so relative paths like `config/targets.json` and `data/monitora.db` resolve properly.
 
 ---
 

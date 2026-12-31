@@ -15,7 +15,13 @@ Monitora strictly separates public templates (versioned in Git) from installatio
 | `.env` | **No (local)** | Holds real secrets (Discord webhooks, bot token, Telegram credentials, private URLs). Listed in `.gitignore`. |
 | `config/targets.json` | **No (local)** | Your actual monitored services and thresholds. Listed in `.gitignore`. |
 
-Create your local files from the templates after cloning:
+Create your local files automatically with the guided setup wizard:
+
+```bash
+npm run setup
+```
+
+Or copy the templates manually (useful for Docker-only hosts):
 
 ```bash
 cp .env.example .env
