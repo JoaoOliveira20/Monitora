@@ -28,9 +28,9 @@ Before implementing a task, read:
 
 1. `CLAUDE.md`
 2. `docs/ARCHITECTURE.md`
-3. `AI_DEVELOPMENT_BLUEPRINT.md` when additional detail is required.
+3. `docs/PROJECT_BLUEPRINT.md` when additional detail is required.
 
-The original blueprint is the broader project specification.
+The original blueprint is the broader project specification. Where legacy MVP restrictions in `docs/ARCHITECTURE.md` or `docs/PROJECT_BLUEPRINT.md` conflict with the Authorized Evolution Scope in Section 20 of this file (SQLite, HTTP API, public status page, SSL monitoring, hot-reload, `/pause` + `/resume`, and Telegram), Section 20 takes precedence until those documents are updated.
 
 Do not silently replace documented requirements with personal architectural preferences.
 
@@ -141,7 +141,7 @@ Avoid `any`.
 
 Avoid `unknown` when a precise type can model the value.
 
-Do not introduce a new runtime, framework, database, queue, cache, or infrastructure component without a concrete requirement.
+Do not introduce a new runtime, framework, database, queue, cache, or infrastructure component without a concrete requirement. Within the authorized evolution scope (see Section 20), local SQLite persistence, a lightweight HTTP API, and a public status page are explicitly permitted.
 
 ---
 
@@ -377,7 +377,7 @@ When changing dependencies or runtime behavior, verify Docker compatibility.
 
 Do not introduce host-runtime assumptions.
 
-Do not publish HTTP ports unless the application actually needs external HTTP traffic.
+Publish HTTP ports only when the HTTP API / public status page is enabled, and bind them safely (defaulting to localhost or an internal reverse-proxy network). Persist local SQLite data in a dedicated directory volume writable by the non-root `node` user.
 
 When appropriate, validate:
 
@@ -547,7 +547,7 @@ Before adding a dependency:
 
 Do not add infrastructure simply because it is common in larger monitoring platforms.
 
-The MVP explicitly avoids unnecessary introduction of:
+Monitora continues to avoid unnecessary heavy infrastructure such as:
 
 ```text
 PostgreSQL
@@ -556,10 +556,9 @@ Kafka
 RabbitMQ
 Kubernetes
 full Prometheus stack
-web dashboard
 ```
 
-unless a concrete requirement changes that decision.
+unless a concrete requirement changes that decision. Local SQLite persistence, a lightweight HTTP API, and a public status page are explicitly authorized (see Section 20), while keeping external dependencies minimal.
 
 ---
 
@@ -602,24 +601,30 @@ Keep the documentation aligned with the actual implementation.
 
 ## 20. Scope Control
 
-Monitora is not intended to become a complete observability platform during the MVP.
+Monitora is not intended to become a complete observability platform.
 
 Do not add features simply because they could be useful someday.
 
-Future monitor types may include:
+### Authorized Evolution Scope
+
+Beyond the original MVP, the following capabilities are explicitly authorized for implementation in planned phases:
+
+- **SQLite** for local persistence (target state, check history with retention, log reading offsets, CPU calculation baselines, alert/retry state, and crash/restart recovery);
+- **HTTP API** for exposing safe, read-only public status, historical availability, uptime, latency, and incident data (with strict sanitization and no unprotected administrative endpoints);
+- **Public status page** providing a responsive, lightweight web UI backed by the public HTTP API without exposing internal URLs, log lines, stack traces, credentials, or internal infrastructure details;
+- **SSL certificate monitoring** for HTTPS targets;
+- **Operational and notification extensions** documented as known limitations: configuration hot-reload, Discord `/pause` and `/resume` commands restricted to authorized server managers, and Telegram as an optional second notification channel.
+
+Future monitor types beyond the currently authorized scope (`http`, `log`, `host`, `ssl`) may include:
 
 ```text
-http
 tcp
 docker
 database
-ssl
 ping
-log
-host
 ```
 
-These are extension possibilities, not permission to implement them without a task.
+These remain extension possibilities, not permission to implement them without an explicit task.
 
 ---
 
@@ -678,4 +683,4 @@ Prefer an intuitive function name over a clever generic helper.
 
 Prefer a simple implementation that satisfies the requirement over infrastructure created for hypothetical future requirements.
 
-The architecture should be extensible, but the MVP should remain small.
+The architecture should be extensible, while keeping the core small and focused.
