@@ -1,0 +1,94 @@
+import { mkdirSync } from "node:fs";
+import { dirname } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+
+import { runDatabaseMigrations } from "./migrations.js";
+
+export class StorageError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "StorageError";
+  }
+}
+
+export interface OpenedDatabase {
+  readonly db: DatabaseSync;
+  readonly path: string;
+  readonly schemaVersion: number;
+  close(): void;
+}
+
+const DEFAULT_BUSY_TIMEOUT_MS = 5000;
+
+function ensureParentDirectory(dbPath: string): void {
+  if (dbPath === ":memory:") {
+    return;
+  }
+  const parentDir = dirname(dbPath);
+  if (parentDir && parentDir !== ".") {
+    mkdirSync(parentDir, { recursive: true });
+  }
+}
+
+function verifyIntegrity(db: DatabaseSync): void {
+  const row = db.prepare("PRAGMA quick_check").get() as { quick_check?: string } | undefined;
+  if (row?.quick_check !== "ok") {
+    throw new StorageError(`SQLite integrity check failed: ${row?.quick_check ?? "unknown error"}`);
+  }
+}
+
+export function openSqliteDatabase(dbPath: string): OpenedDatabase {
+  let db: DatabaseSync | undefined;
+
+  try {
+    ensureParentDirectory(dbPath);
+    db = new DatabaseSync(dbPath);
+
+    if (dbPath !== ":memory:") {
+      db.exec("PRAGMA journal_mode = WAL");
+      db.exec("PRAGMA synchronous = NORMAL");
+    }
+    db.exec(`PRAGMA busy_timeout = ${DEFAULT_BUSY_TIMEOUT_MS}`);
+    db.exec("PRAGMA foreign_keys = ON");
+
+    verifyIntegrity(db);
+    const schemaVersion = runDatabaseMigrations(db);
+
+    let closed = false;
+    const handle = db;
+
+    return {
+      db: handle,
+      path: dbPath,
+      schemaVersion,
+      close(): void {
+        if (closed) {
+          return;
+        }
+        closed = true;
+        try {
+          if (dbPath !== ":memory:") {
+            handle.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+          }
+        } catch {
+        }
+        try {
+          handle.close();
+        } catch {
+        }
+      },
+    };
+  } catch (error) {
+    if (db) {
+      try {
+        db.close();
+      } catch {
+      }
+    }
+    if (error instanceof StorageError) {
+      throw error;
+    }
+    const reason = error instanceof Error ? error.message : String(error);
+    throw new StorageError(`failed to initialize SQLite database at "${dbPath}": ${reason}`);
+  }
+}

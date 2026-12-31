@@ -1,3 +1,4 @@
+import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
 import type { Client } from "discord.js";
@@ -6,6 +7,7 @@ import { loadTargetsConfig } from "./config/loader.js";
 import type { MonitoraConfig, Target } from "./config/schema.js";
 import { startDiscordBot } from "./discord/bot.js";
 import { sendAlertToDiscord } from "./discord/notifier.js";
+import { LogMonitor } from "./logs/log-monitor.js";
 import { AlertDeliveryService } from "./monitoring/alert-delivery.js";
 import {
   buildCooldownLogSummaryEvent,
@@ -16,16 +18,45 @@ import {
 import { createDispatcher } from "./monitoring/dispatch.js";
 import { Scheduler } from "./monitoring/scheduler.js";
 import { isCheckExecutionError, StateStore } from "./monitoring/state-store.js";
+import { openSqliteDatabase, type OpenedDatabase } from "./storage/database.js";
+import { DEFAULT_HISTORY_RETENTION_DAYS, PersistenceRepository } from "./storage/repository.js";
+import { HostMonitor } from "./system/host-metrics.js";
 import type { AlertEvent, CheckResult, LogCheckMetadata } from "./types/index.js";
 
 const RETRY_POLL_INTERVAL_MS = 5_000;
+const PRUNE_INTERVAL_MS = 6 * 60 * 60 * 1000;
+const MAX_RETENTION_DAYS = 365;
 
 export function resolveMonitorName(env: NodeJS.ProcessEnv): string {
   return env.MONITOR_NAME || "Monitora";
 }
 
+export function resolveDatabasePath(env: NodeJS.ProcessEnv): string {
+  return env.MONITORA_DB_PATH || resolve(process.cwd(), "data/monitora.db");
+}
+
+export function resolveHistoryRetentionDays(env: NodeJS.ProcessEnv): number {
+  const raw = env.MONITORA_HISTORY_RETENTION_DAYS;
+  if (!raw) {
+    return DEFAULT_HISTORY_RETENTION_DAYS;
+  }
+  const parsed = Number(raw);
+  if (!Number.isInteger(parsed) || parsed < 1 || parsed > MAX_RETENTION_DAYS) {
+    throw new Error(`MONITORA_HISTORY_RETENTION_DAYS must be an integer between 1 and ${MAX_RETENTION_DAYS}`);
+  }
+  return parsed;
+}
+
 function getErrorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+function runSafePersistenceWrite(context: string, operation: () => void): void {
+  try {
+    operation();
+  } catch (error) {
+    console.error(`persistence write failed (${context}): ${getErrorMessage(error)}`);
+  }
 }
 
 function loadConfigOrExit(): MonitoraConfig {
@@ -33,6 +64,15 @@ function loadConfigOrExit(): MonitoraConfig {
     return loadTargetsConfig();
   } catch (error) {
     console.error(`failed to load configuration: ${getErrorMessage(error)}`);
+    process.exit(1);
+  }
+}
+
+function openDatabaseOrExit(dbPath: string): OpenedDatabase {
+  try {
+    return openSqliteDatabase(dbPath);
+  } catch (error) {
+    console.error(`failed to open database: ${getErrorMessage(error)}`);
     process.exit(1);
   }
 }
@@ -89,12 +129,26 @@ export function processCheckResult(
   targetsById: Map<string, Target>,
   target: Target,
   result: CheckResult,
-  now: Date = new Date()
+  now: Date = new Date(),
+  repository?: PersistenceRepository
 ): void {
   const transition = stateStore.recordCheckResult(target, result);
   const state = stateStore.getState(target.id);
   if (!state) {
     return;
+  }
+
+  if (repository) {
+    runSafePersistenceWrite(`check_history:${target.id}`, () => {
+      repository.recordCheckHistory(result, isCheckExecutionError(target, result));
+      if (target.type !== "log") {
+        if (transition?.newStatus === "DOWN") {
+          repository.openIncident(target.id, state.firstFailureAt ?? transition.occurredAt, state.lastError);
+        } else if (transition?.previousStatus === "DOWN" && transition.newStatus === "UP") {
+          repository.resolveIncident(target.id, transition.occurredAt, transition.downtimeMs);
+        }
+      }
+    });
   }
 
   const events: AlertEvent[] = [];
@@ -167,21 +221,82 @@ async function maybeStartDiscordBot(
   }
 }
 
-async function startMonitoring(monitorName: string, config: MonitoraConfig): Promise<void> {
+async function startMonitoring(
+  monitorName: string,
+  config: MonitoraConfig,
+  openedDb: OpenedDatabase,
+  retentionDays: number
+): Promise<void> {
   const enabledCount = config.targets.filter((target) => target.enabled).length;
   console.log(`loaded ${config.targets.length} target(s), ${enabledCount} enabled`);
 
-  const stateStore = new StateStore();
+  const repository = new PersistenceRepository(openedDb.db);
+  runSafePersistenceWrite("initial_prune", () => {
+    const pruned = repository.pruneExpiredRecords(new Date(), retentionDays);
+    if (pruned.deletedCheckHistory > 0 || pruned.deletedDeliveredKeys > 0 || pruned.deletedIncidents > 0) {
+      console.log(
+        `pruned expired records (checks=${pruned.deletedCheckHistory}, deliveredKeys=${pruned.deletedDeliveredKeys}, incidents=${pruned.deletedIncidents})`
+      );
+    }
+  });
+
+  const stateStore = new StateStore({
+    initialStates: repository.loadAllTargetStates(),
+    onStateChange: (state) => {
+      runSafePersistenceWrite(`target_state:${state.targetId}`, () => {
+        repository.saveTargetState(state);
+      });
+    },
+  });
+
+  const logMonitor = new LogMonitor({
+    initialStates: repository.loadAllLogReadStates(),
+    onStateChange: (targetId, readState) => {
+      runSafePersistenceWrite(`log_read_state:${targetId}`, () => {
+        repository.saveLogReadState(targetId, readState);
+      });
+    },
+  });
+
+  const hostMonitor = new HostMonitor({
+    initialSnapshots: repository.loadAllCpuSnapshots(),
+    onSnapshotChange: (targetId, snapshot) => {
+      runSafePersistenceWrite(`cpu_baseline:${targetId}`, () => {
+        repository.saveCpuSnapshot(targetId, snapshot);
+      });
+    },
+  });
+
   const targetsById = new Map<string, Target>(config.targets.map((target) => [target.id, target]));
   const alertDelivery = new AlertDeliveryService(sendAlertToDiscord, stateStore, {
     onError: (targetId, message) => {
       console.error(`alert delivery error for target "${targetId}": ${message}`);
     },
+    onPendingChange: (lockKey, delivery) => {
+      runSafePersistenceWrite(`pending_delivery:${lockKey}`, () => {
+        repository.savePendingDelivery(lockKey, delivery);
+      });
+    },
+    onPendingDelete: (lockKey) => {
+      runSafePersistenceWrite(`delete_pending_delivery:${lockKey}`, () => {
+        repository.deletePendingDelivery(lockKey);
+      });
+    },
+    onDelivered: (dedupKey, targetId, eventType, deliveredAt) => {
+      runSafePersistenceWrite(`delivered_key:${dedupKey}`, () => {
+        repository.saveDeliveredAlertKey(dedupKey, targetId, eventType, deliveredAt);
+      });
+    },
   });
-  const checkTarget = createDispatcher();
+
+  alertDelivery.restoreDeliveredKeys(repository.loadDeliveredAlertKeys());
+  alertDelivery.restorePendingDeliveries(repository.loadPendingDeliveries());
+
+  const checkTarget = createDispatcher({ logMonitor, hostMonitor });
 
   const scheduler = new Scheduler(config.targets, checkTarget, {
-    onResult: (target, result) => processCheckResult(stateStore, alertDelivery, targetsById, target, result),
+    onResult: (target, result) =>
+      processCheckResult(stateStore, alertDelivery, targetsById, target, result, new Date(), repository),
     onCheckError: handleCheckError,
   });
 
@@ -191,6 +306,12 @@ async function startMonitoring(monitorName: string, config: MonitoraConfig): Pro
       console.error(`unexpected error retrying pending alerts: ${getErrorMessage(error)}`);
     });
   }, RETRY_POLL_INTERVAL_MS);
+  const pruneTimer = setInterval(() => {
+    runSafePersistenceWrite("scheduled_prune", () => {
+      repository.pruneExpiredRecords(new Date(), retentionDays);
+    });
+  }, PRUNE_INTERVAL_MS);
+
   let discordClient: Client | undefined;
   let isShuttingDown = false;
 
@@ -200,11 +321,13 @@ async function startMonitoring(monitorName: string, config: MonitoraConfig): Pro
     }
     isShuttingDown = true;
     console.log(`received ${signal}, shutting down`);
+    clearInterval(pruneTimer);
     clearInterval(retryTimer);
     clearInterval(keepAliveHandle);
     await scheduler.stop();
     await alertDelivery.stop();
     await discordClient?.destroy();
+    openedDb.close();
     process.exit(0);
   };
 
@@ -212,6 +335,9 @@ async function startMonitoring(monitorName: string, config: MonitoraConfig): Pro
   process.on("SIGINT", () => void shutdown("SIGINT"));
 
   scheduler.start();
+  void alertDelivery.retryDueDeliveries(targetsById).catch((error) => {
+    console.error(`unexpected error retrying restored pending alerts: ${getErrorMessage(error)}`);
+  });
   discordClient = await maybeStartDiscordBot(monitorName, config, stateStore);
 }
 
@@ -222,7 +348,19 @@ async function main(): Promise<void> {
   console.log(`${monitorName} starting in ${environment} mode`);
 
   const config = loadConfigOrExit();
-  await startMonitoring(monitorName, config);
+  let retentionDays: number;
+  try {
+    retentionDays = resolveHistoryRetentionDays(process.env);
+  } catch (error) {
+    console.error(`invalid configuration: ${getErrorMessage(error)}`);
+    process.exit(1);
+  }
+
+  const dbPath = resolveDatabasePath(process.env);
+  const openedDb = openDatabaseOrExit(dbPath);
+  console.log(`SQLite storage ready at ${openedDb.path} (schema v${openedDb.schemaVersion}, retention ${retentionDays}d)`);
+
+  await startMonitoring(monitorName, config, openedDb, retentionDays);
 }
 
 const isMainModule = process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href;

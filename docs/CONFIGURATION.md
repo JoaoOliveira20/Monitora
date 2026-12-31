@@ -41,6 +41,13 @@ Depois de copiar `config/targets.example.json` para `config/targets.json`, edite
 
 Depois de editar `config/targets.json` com o container já rodando, é preciso `docker compose restart monitor` — o arquivo só é lido na inicialização, não recarrega sozinho como o código em `src/`.
 
+## Persistência local (SQLite)
+
+O Monitora persiste estado dos alvos, histórico de checagens, incidentes, posição de leitura de logs, baseline de CPU e fila de retentativas de alertas em um banco SQLite local:
+
+- `MONITORA_DB_PATH`: caminho do arquivo `.db` (padrão local: `data/monitora.db`; padrão no Docker: `/app/data/monitora.db`, montado em volume nomeado `monitora_data` com permissão para o usuário `node`).
+- `MONITORA_HISTORY_RETENTION_DAYS`: retenção do histórico de checagens e chaves de deduplicação em dias (padrão: `35` dias, cobrindo estatísticas de 24h, 7d e 30d com margem; incidentes resolvidos são mantidos por no mínimo 90 dias). Registros expirados são limpos automaticamente na inicialização e periodicamente a cada 6 horas.
+
 ## Regra de manutenção dos arquivos de exemplo
 
 `config/targets.example.json` e `.env.example` **não são arquivos descartáveis** — são parte da API pública/contrato de configuração do projeto, no mesmo nível que o código.

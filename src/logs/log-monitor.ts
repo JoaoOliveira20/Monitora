@@ -14,6 +14,11 @@ export interface LogReadState {
   wasMissing?: boolean;
 }
 
+export interface LogMonitorOptions {
+  initialStates?: Map<string, LogReadState>;
+  onStateChange?: (targetId: string, readState: LogReadState) => void;
+}
+
 const MAX_MATCHED_LINE_LENGTH = 500;
 const NEWLINE_BYTE = 0x0a;
 const FINGERPRINT_BYTE_LENGTH = 64;
@@ -130,7 +135,18 @@ async function readNewLinesFromHandle(
 }
 
 export class LogMonitor {
-  private readonly state = new Map<string, LogReadState>();
+  private readonly state: Map<string, LogReadState>;
+  private readonly onStateChange?: (targetId: string, readState: LogReadState) => void;
+
+  constructor(options: LogMonitorOptions = {}) {
+    this.state = new Map(options.initialStates);
+    this.onStateChange = options.onStateChange;
+  }
+
+  private saveState(targetId: string, readState: LogReadState): void {
+    this.state.set(targetId, readState);
+    this.onStateChange?.(targetId, readState);
+  }
 
   async checkTarget(target: LogTarget): Promise<LogCheckResult> {
     const checkedAt = new Date();
@@ -158,7 +174,7 @@ export class LogMonitor {
       handle = await open(target.path, "r");
     } catch (error) {
       if (previous !== undefined && getErrnoCode(error) === "ENOENT") {
-        this.state.set(target.id, { ...previous, wasMissing: true });
+        this.saveState(target.id, { ...previous, wasMissing: true });
       }
       return buildResult(false, describeFileError(error), { matchCount: 0 }, true);
     }
@@ -171,7 +187,7 @@ export class LogMonitor {
 
       if (previous === undefined) {
         const fingerprint = await readTailFingerprint(handle, stats.size);
-        this.state.set(target.id, {
+        this.saveState(target.id, {
           offset: stats.size,
           inode: stats.ino,
           tailBytesHex: fingerprint.tailBytesHex,
@@ -190,7 +206,7 @@ export class LogMonitor {
 
       if (stats.size <= startOffset) {
         const fingerprint = await readTailFingerprint(handle, startOffset);
-        this.state.set(target.id, {
+        this.saveState(target.id, {
           offset: startOffset,
           inode: stats.ino,
           tailBytesHex: fingerprint.tailBytesHex,
@@ -203,7 +219,7 @@ export class LogMonitor {
       const nextOffset = startOffset + readResult.bytesRead;
       const fingerprint = await readTailFingerprint(handle, nextOffset);
 
-      this.state.set(target.id, {
+      this.saveState(target.id, {
         offset: nextOffset,
         inode: stats.ino,
         tailBytesHex: fingerprint.tailBytesHex,

@@ -7,9 +7,14 @@ import type { CheckResult, HostCheckMetadata } from "../types/index.js";
 
 export type HostCheckResult = CheckResult<HostCheckMetadata>;
 
-interface CpuSnapshot {
+export interface CpuSnapshot {
   totalSeconds: number;
   idleSeconds: number;
+}
+
+export interface HostMonitorOptions {
+  initialSnapshots?: Map<string, CpuSnapshot>;
+  onSnapshotChange?: (targetId: string, snapshot: CpuSnapshot) => void;
 }
 
 function summarizeCpuSeconds(samples: PrometheusSample[]): CpuSnapshot | undefined {
@@ -86,7 +91,13 @@ function describeExceededThresholds(metadata: HostCheckMetadata, target: HostTar
 }
 
 export class HostMonitor {
-  private readonly previousCpuSnapshots = new Map<string, CpuSnapshot>();
+  private readonly previousCpuSnapshots: Map<string, CpuSnapshot>;
+  private readonly onSnapshotChange?: (targetId: string, snapshot: CpuSnapshot) => void;
+
+  constructor(options: HostMonitorOptions = {}) {
+    this.previousCpuSnapshots = new Map(options.initialSnapshots);
+    this.onSnapshotChange = options.onSnapshotChange;
+  }
 
   async checkTarget(target: HostTarget): Promise<HostCheckResult> {
     const checkedAt = new Date();
@@ -137,6 +148,7 @@ export class HostMonitor {
         cpuPercent = calculateCpuPercent(cpuSnapshot, previousSnapshot);
       }
       this.previousCpuSnapshots.set(target.id, cpuSnapshot);
+      this.onSnapshotChange?.(target.id, cpuSnapshot);
     }
 
     return {

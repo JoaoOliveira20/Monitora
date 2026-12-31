@@ -29,6 +29,9 @@ export interface AlertDeliveryOptions {
   sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
   now?: () => Date;
   onError?: (targetId: string, message: string) => void;
+  onPendingChange?: (lockKey: string, delivery: PendingDelivery) => void;
+  onPendingDelete?: (lockKey: string) => void;
+  onDelivered?: (dedupKey: string, targetId: string, eventType: AlertEventType, deliveredAt: Date) => void;
 }
 
 const DEFAULT_MAX_ATTEMPTS = 4;
@@ -68,6 +71,14 @@ export class AlertDeliveryService {
   private readonly sleepFn: (ms: number, signal: AbortSignal) => Promise<void>;
   private readonly nowFn: () => Date;
   private readonly onError?: (targetId: string, message: string) => void;
+  private readonly onPendingChange?: (lockKey: string, delivery: PendingDelivery) => void;
+  private readonly onPendingDelete?: (lockKey: string) => void;
+  private readonly onDelivered?: (
+    dedupKey: string,
+    targetId: string,
+    eventType: AlertEventType,
+    deliveredAt: Date
+  ) => void;
 
   private readonly activeLockKeys = new Set<string>();
   private readonly deliveredKeys = new Set<string>();
@@ -90,6 +101,9 @@ export class AlertDeliveryService {
     this.sleepFn = options.sleep ?? defaultSleep;
     this.nowFn = options.now ?? (() => new Date());
     this.onError = options.onError;
+    this.onPendingChange = options.onPendingChange;
+    this.onPendingDelete = options.onPendingDelete;
+    this.onDelivered = options.onDelivered;
   }
 
   getPendingDeliveries(): PendingDelivery[] {
@@ -123,6 +137,11 @@ export class AlertDeliveryService {
   restoreDeliveredKeys(keys: string[]): void {
     for (const key of keys) {
       this.rememberDeliveredKey(key);
+    }
+    for (const [lockKey, pending] of this.pendingDeliveries.entries()) {
+      if (this.deliveredKeys.has(pending.dedupKey)) {
+        this.pendingDeliveries.delete(lockKey);
+      }
     }
   }
 
@@ -161,7 +180,7 @@ export class AlertDeliveryService {
       }
       const target = targetsById.get(pending.targetId);
       if (!target) {
-        this.pendingDeliveries.delete(lockKey);
+        this.removePending(lockKey);
         continue;
       }
       dueEntries.push({ lockKey, pending, target });
@@ -197,7 +216,7 @@ export class AlertDeliveryService {
       return;
     }
     for (const oldType of supersededTypes) {
-      this.pendingDeliveries.delete(buildActiveLockKey(targetId, oldType));
+      this.removePending(buildActiveLockKey(targetId, oldType));
     }
   }
 
@@ -264,16 +283,18 @@ export class AlertDeliveryService {
         }
 
         if (result.success) {
-          this.pendingDeliveries.delete(lockKey);
+          const deliveredAt = this.nowFn();
+          this.removePending(lockKey);
           this.rememberDeliveredKey(dedupKey);
-          this.stateStore.recordAlertSent(target.id, this.nowFn(), event.type);
+          this.onDelivered?.(dedupKey, target.id, event.type, deliveredAt);
+          this.stateStore.recordAlertSent(target.id, deliveredAt, event.type);
           return "delivered";
         }
 
         lastError = result.error ?? "failed to deliver notification";
 
         if (result.permanent) {
-          this.pendingDeliveries.delete(lockKey);
+          this.removePending(lockKey);
           this.onError?.(target.id, `permanent alert delivery failure: ${lastError}`);
           return "permanent_failure";
         }
@@ -306,6 +327,12 @@ export class AlertDeliveryService {
     }
   }
 
+  private removePending(lockKey: string): void {
+    if (this.pendingDeliveries.delete(lockKey)) {
+      this.onPendingDelete?.(lockKey);
+    }
+  }
+
   private storePending(
     lockKey: string,
     dedupKey: string,
@@ -315,13 +342,15 @@ export class AlertDeliveryService {
     lastError: string
   ): void {
     const nextRetryAt = new Date(this.nowFn().getTime() + this.computeNextPendingRetryDelayMs(totalAttempts));
-    this.pendingDeliveries.set(lockKey, {
+    const delivery: PendingDelivery = {
       dedupKey,
       targetId,
       event,
       attempts: totalAttempts,
       nextRetryAt,
       lastError,
-    });
+    };
+    this.pendingDeliveries.set(lockKey, delivery);
+    this.onPendingChange?.(lockKey, delivery);
   }
 }

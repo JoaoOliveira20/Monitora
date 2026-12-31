@@ -89,8 +89,28 @@ function resolveNextStatus(
   return previousStatus;
 }
 
+export interface StateStoreOptions {
+  initialStates?: MonitorState[];
+  onStateChange?: (state: MonitorState) => void;
+}
+
 export class StateStore {
   private readonly states = new Map<string, MonitorState>();
+  private readonly onStateChange?: (state: MonitorState) => void;
+
+  constructor(options: StateStoreOptions = {}) {
+    if (options.initialStates) {
+      for (const state of options.initialStates) {
+        this.states.set(state.targetId, state);
+      }
+    }
+    this.onStateChange = options.onStateChange;
+  }
+
+  private saveState(state: MonitorState): void {
+    this.states.set(state.targetId, state);
+    this.onStateChange?.(state);
+  }
 
   getState(targetId: string): MonitorState | undefined {
     return this.states.get(targetId);
@@ -110,7 +130,7 @@ export class StateStore {
       if (state.checkError === undefined) {
         return;
       }
-      this.states.set(targetId, {
+      this.saveState({
         ...state,
         checkErrorAlerted: true,
         lastCheckErrorAlertAt: sentAt,
@@ -119,7 +139,7 @@ export class StateStore {
     }
 
     if (eventType === "CHECK_RECOVERED") {
-      this.states.set(targetId, {
+      this.saveState({
         ...state,
         checkErrorAlerted: false,
         checkErrorRecoveryPending: false,
@@ -132,7 +152,7 @@ export class StateStore {
       return;
     }
 
-    this.states.set(targetId, { ...state, lastAlertAt: sentAt });
+    this.saveState({ ...state, lastAlertAt: sentAt });
   }
 
   clearCheckErrorRecoveryPending(targetId: string): void {
@@ -140,7 +160,7 @@ export class StateStore {
     if (!state || !state.checkErrorRecoveryPending) {
       return;
     }
-    this.states.set(targetId, {
+    this.saveState({
       ...state,
       checkErrorRecoveryPending: false,
       checkErrorRecoveredDurationMs: undefined,
@@ -163,7 +183,7 @@ export class StateStore {
       lastMatchedAt: matchedAt,
     };
 
-    this.states.set(targetId, { ...state, pendingLogSummary: updatedSummary });
+    this.saveState({ ...state, pendingLogSummary: updatedSummary });
   }
 
   takePendingLogSummary(targetId: string): PendingLogSummary | undefined {
@@ -173,7 +193,7 @@ export class StateStore {
     }
 
     const summary = state.pendingLogSummary;
-    this.states.set(targetId, { ...state, pendingLogSummary: undefined });
+    this.saveState({ ...state, pendingLogSummary: undefined });
     return summary;
   }
 
@@ -190,7 +210,7 @@ export class StateStore {
         checkErrorRecoveryPending: false,
         checkErrorRecoveredDurationMs: undefined,
       };
-      this.states.set(target.id, next);
+      this.saveState(next);
       return undefined;
     }
 
@@ -232,7 +252,7 @@ export class StateStore {
       pendingLogSummary: previous.pendingLogSummary,
     };
 
-    this.states.set(target.id, next);
+    this.saveState(next);
 
     if (nextStatus === previousStatus) {
       return undefined;

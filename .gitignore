@@ -6,6 +6,13 @@ dist/
 .env.*.local
 config/targets.json
 
+# banco local SQLite
+data/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite*
+
 *.log
 npm-debug.log*
 logs/*.log

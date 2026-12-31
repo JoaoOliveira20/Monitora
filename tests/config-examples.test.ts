@@ -37,6 +37,8 @@ test(".env.example lists every variable the project reads from process.env", () 
     "NODE_ENV",
     "MONITOR_NAME",
     "MONITORA_CONFIG_PATH",
+    "MONITORA_DB_PATH",
+    "MONITORA_HISTORY_RETENTION_DAYS",
     "DISCORD_WEBHOOK_MAIN",
     "DISCORD_TOKEN",
     "DISCORD_CLIENT_ID",
