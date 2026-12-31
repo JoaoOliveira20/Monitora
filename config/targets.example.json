@@ -15,7 +15,9 @@
       "enabled": false,
       "public": true,
       "url": "https://example.com",
-      "discordWebhookEnv": "DISCORD_WEBHOOK_MAIN"
+      "discordWebhookEnv": "DISCORD_WEBHOOK_MAIN",
+      "telegramBotTokenEnv": "TELEGRAM_BOT_TOKEN",
+      "telegramChatIdEnv": "TELEGRAM_CHAT_ID"
     },
     {
       "id": "example-internal-api",

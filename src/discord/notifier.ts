@@ -23,6 +23,9 @@ function truncateField(value: string): string {
 }
 
 function resolveWebhookUrl(target: Target): string {
+  if (!target.discordWebhookEnv) {
+    throw new Error(`target "${target.id}" does not configure a Discord webhook`);
+  }
   const value = process.env[target.discordWebhookEnv];
   if (!value) {
     throw new Error(

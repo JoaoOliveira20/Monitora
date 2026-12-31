@@ -631,13 +631,17 @@ export class PersistenceRepository {
   }
 
   loadAllLogReadStates(): Map<string, LogReadState> {
-    const rows = this.db.prepare("SELECT * FROM log_read_states").all() as Record<string, unknown>[];
+    const rows = this.db
+      .prepare(
+        "SELECT target_id, offset, CAST(inode AS TEXT) AS inode_text, tail_bytes_hex, tail_length, was_missing FROM log_read_states"
+      )
+      .all() as Record<string, unknown>[];
     const map = new Map<string, LogReadState>();
 
     for (const row of rows) {
       map.set(String(row.target_id), {
         offset: Number(row.offset),
-        inode: Number(row.inode),
+        inode: String(row.inode_text),
         tailBytesHex: String(row.tail_bytes_hex),
         tailLength: Number(row.tail_length),
         wasMissing: row.was_missing === 1 ? true : undefined,
@@ -678,11 +682,12 @@ export class PersistenceRepository {
     this.db
       .prepare(
         `INSERT INTO pending_alert_deliveries (
-           lock_key, dedup_key, target_id, event_type, event_json, attempts, next_retry_at, last_error, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+           lock_key, dedup_key, target_id, channel_name, event_type, event_json, attempts, next_retry_at, last_error, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(lock_key) DO UPDATE SET
            dedup_key = excluded.dedup_key,
            target_id = excluded.target_id,
+           channel_name = excluded.channel_name,
            event_type = excluded.event_type,
            event_json = excluded.event_json,
            attempts = excluded.attempts,
@@ -694,6 +699,7 @@ export class PersistenceRepository {
         lockKey,
         delivery.dedupKey,
         delivery.targetId,
+        delivery.channelName ?? null,
         delivery.event.type,
         serializeAlertEvent(delivery.event),
         delivery.attempts,
@@ -719,6 +725,7 @@ export class PersistenceRepository {
       deliveries.push({
         dedupKey: String(row.dedup_key),
         targetId: String(row.target_id),
+        channelName: typeof row.channel_name === "string" ? row.channel_name : undefined,
         event,
         attempts: Number(row.attempts),
         nextRetryAt: new Date(Number(row.next_retry_at)),
@@ -805,6 +812,22 @@ export class PersistenceRepository {
            updated_at = excluded.updated_at`
       )
       .run(targetId, paused ? 1 : 0, toEpochMs(pausedAt), pausedBy ?? null, Date.now());
+  }
+
+  clearAllPausedTargets(): void {
+    this.db.prepare("UPDATE target_states SET paused = 0, paused_at = NULL, paused_by = NULL WHERE paused = 1").run();
+  }
+
+  saveGlobalPause(paused: boolean, actorUserId?: string, now: Date = new Date()): void {
+    if (paused) {
+      this.saveAlertMarker("system:global_pause", "__system__", now, { pausedBy: actorUserId });
+    } else {
+      this.deleteAlertMarker("system:global_pause");
+    }
+  }
+
+  loadGlobalPause(): boolean {
+    return this.getAlertMarker("system:global_pause") !== undefined;
   }
 
   loadPausedTargetIds(): Set<string> {

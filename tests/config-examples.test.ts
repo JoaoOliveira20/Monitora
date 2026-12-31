@@ -47,6 +47,8 @@ test(".env.example lists every variable the project reads from process.env", () 
     "DISCORD_TOKEN",
     "DISCORD_CLIENT_ID",
     "DISCORD_GUILD_ID",
+    "TELEGRAM_BOT_TOKEN",
+    "TELEGRAM_CHAT_ID",
   ];
 
   for (const variableName of requiredVariableNames) {

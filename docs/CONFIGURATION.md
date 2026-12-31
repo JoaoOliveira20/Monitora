@@ -39,7 +39,7 @@ Essa separação existe justamente para que `config/targets.json` pudesse, em te
 
 Depois de copiar `config/targets.example.json` para `config/targets.json`, edite a lista de `targets`: adicione um objeto por serviço que você quer monitorar (`type: "http"`, `"log"`, `"host"` ou `"ssl"`), removendo os exemplos que não fizerem sentido pra você e ajustando `id`, `name`, `url`/`path`/`metricsUrl` conforme o tipo. O `config/targets.example.json` já mostra a forma válida de cada tipo — use como modelo. A referência completa de cada campo (obrigatório vs. opcional, o que cada um faz) está no README, seção [`config/targets.json`](../README.md#configtargetsjson).
 
-Depois de editar `config/targets.json` com o container já rodando, é preciso `docker compose restart monitor` — o arquivo só é lido na inicialização, não recarrega sozinho como o código em `src/`.
+Alterações em `config/targets.json` são recarregadas automaticamente em tempo de execução (hot-reload): o novo arquivo é validado por completo antes de ser aplicado e, se contiver erros, a configuração anterior permanece ativa sem interromper o monitoramento. Alterações em `.env` ainda exigem reinicialização do container/processo.
 
 ## Persistência local (SQLite)
 
@@ -63,6 +63,12 @@ Alvos do tipo `"ssl"` monitoram certificados TLS de endpoints `https://` (`url` 
 - Envia no máximo 1 alerta por dia por alvo e condição (`expiring_soon`, `expired`, `invalid`), com estado persistido no SQLite para evitar duplicação após reinicializações.
 - Falhas de conexão TLS ou indisponibilidade do servidor geram `CHECK_ERROR`, diferenciando erros de verificação de problemas reais no certificado.
 - A renovação/regularização do certificado dispara automaticamente um alerta `SSL_RECOVERED`.
+
+## Telegram (Canal Opcional) e Comandos `/pause` e `/resume`
+
+- Cada target pode configurar `discordWebhookEnv`, `telegramBotTokenEnv` + `telegramChatIdEnv`, ou ambos simultaneamente (ao menos um canal é obrigatório).
+- As credenciais do Telegram (`TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` ou nomes customizados por target) ficam exclusivamente em variáveis de ambiente no `.env`.
+- Os comandos `/pause` e `/resume` do bot do Discord permitem pausar/retomar um alvo específico ou todo o monitoramento (suspende checagens e novos alertas e persiste o estado no SQLite) e exigem a permissão **Gerenciar Servidor (`ManageGuild`)**.
 
 ## Regra de manutenção dos arquivos de exemplo
 

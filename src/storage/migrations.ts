@@ -74,7 +74,7 @@ export const DATABASE_MIGRATIONS: DatabaseMigration[] = [
         CREATE TABLE IF NOT EXISTS log_read_states (
           target_id TEXT PRIMARY KEY,
           offset INTEGER NOT NULL,
-          inode INTEGER NOT NULL,
+          inode TEXT NOT NULL,
           tail_bytes_hex TEXT NOT NULL,
           tail_length INTEGER NOT NULL,
           was_missing INTEGER NOT NULL DEFAULT 0,
@@ -120,6 +120,17 @@ export const DATABASE_MIGRATIONS: DatabaseMigration[] = [
           metadata_json TEXT
         );
       `);
+    },
+  },
+  {
+    version: 2,
+    name: "add_channel_name_to_pending_deliveries",
+    up(db: DatabaseSync): void {
+      const columns = db.prepare("PRAGMA table_info(pending_alert_deliveries)").all() as Array<{ name?: string }>;
+      const hasChannelName = columns.some((column) => column.name === "channel_name");
+      if (!hasChannelName) {
+        db.exec("ALTER TABLE pending_alert_deliveries ADD COLUMN channel_name TEXT");
+      }
     },
   },
 ];

@@ -3,10 +3,12 @@ import { pathToFileURL } from "node:url";
 
 import type { Client } from "discord.js";
 
-import { loadTargetsConfig } from "./config/loader.js";
+import type { MonitoringController } from "./commands/control.js";
+import type { StatusPauseInfo } from "./commands/status.js";
+import { loadTargetsConfig, resolveDefaultConfigPath } from "./config/loader.js";
+import { ConfigReloader } from "./config/reloader.js";
 import type { MonitoraConfig, Target } from "./config/schema.js";
 import { startDiscordBot } from "./discord/bot.js";
-import { sendAlertToDiscord } from "./discord/notifier.js";
 import { startHttpStatusServer, type RunningHttpServer } from "./http/server.js";
 import { LogMonitor } from "./logs/log-monitor.js";
 import { AlertDeliveryService } from "./monitoring/alert-delivery.js";
@@ -19,6 +21,7 @@ import {
 import { createDispatcher } from "./monitoring/dispatch.js";
 import { Scheduler } from "./monitoring/scheduler.js";
 import { isCheckExecutionError, StateStore } from "./monitoring/state-store.js";
+import { createDefaultNotificationChannels } from "./notifications/channels.js";
 import { openSqliteDatabase, type OpenedDatabase } from "./storage/database.js";
 import { DEFAULT_HISTORY_RETENTION_DAYS, PersistenceRepository } from "./storage/repository.js";
 import { HostMonitor } from "./system/host-metrics.js";
@@ -82,9 +85,9 @@ function runSafePersistenceWrite(context: string, operation: () => void): void {
   }
 }
 
-function loadConfigOrExit(): MonitoraConfig {
+function loadConfigOrExit(configPath: string): MonitoraConfig {
   try {
-    return loadTargetsConfig();
+    return loadTargetsConfig(configPath);
   } catch (error) {
     console.error(`failed to load configuration: ${getErrorMessage(error)}`);
     process.exit(1);
@@ -120,7 +123,7 @@ function resolveLogMatchEvent(
   const deferLogMatch = shouldDeferLogMatch(
     target,
     state,
-    alertDelivery.hasActiveOrPending(target.id, "LOG_MATCH"),
+    alertDelivery.hasActiveOrPending(target.id, "LOG_MATCH", target),
     now
   );
 
@@ -231,8 +234,10 @@ function keepProcessAlive(): NodeJS.Timeout {
 
 async function maybeStartDiscordBot(
   monitorName: string,
-  config: MonitoraConfig,
-  stateStore: StateStore
+  getTargets: () => Target[],
+  stateStore: StateStore,
+  controller: MonitoringController,
+  getPauseInfo: () => StatusPauseInfo
 ): Promise<Client | undefined> {
   const token = process.env.DISCORD_TOKEN;
   const clientId = process.env.DISCORD_CLIENT_ID;
@@ -248,10 +253,12 @@ async function maybeStartDiscordBot(
       clientId,
       guildId: process.env.DISCORD_GUILD_ID || undefined,
       monitorName,
-      targets: config.targets,
+      getTargets,
       stateStore,
+      controller,
+      getPauseInfo,
     });
-    console.log("Discord bot connected, /status command registered");
+    console.log("Discord bot connected, /status, /pause and /resume commands registered");
     return client;
   } catch (error) {
     console.error(`failed to start Discord bot: ${getErrorMessage(error)}`);
@@ -308,13 +315,16 @@ export function persistDeliveredSslMarker(
 
 async function startMonitoring(
   monitorName: string,
-  config: MonitoraConfig,
+  initialConfig: MonitoraConfig,
+  configPath: string,
   openedDb: OpenedDatabase,
   retentionDays: number,
   httpConfig: HttpServerConfig | undefined
 ): Promise<void> {
-  const enabledCount = config.targets.filter((target) => target.enabled).length;
-  console.log(`loaded ${config.targets.length} target(s), ${enabledCount} enabled`);
+  let activeTargets: Target[] = [...initialConfig.targets];
+  const targetsById = new Map<string, Target>(activeTargets.map((target) => [target.id, target]));
+  const enabledCount = activeTargets.filter((target) => target.enabled).length;
+  console.log(`loaded ${activeTargets.length} target(s), ${enabledCount} enabled`);
 
   const repository = new PersistenceRepository(openedDb.db);
   runSafePersistenceWrite("initial_prune", () => {
@@ -354,8 +364,7 @@ async function startMonitoring(
     },
   });
 
-  const targetsById = new Map<string, Target>(config.targets.map((target) => [target.id, target]));
-  const alertDelivery = new AlertDeliveryService(sendAlertToDiscord, stateStore, {
+  const alertDelivery = new AlertDeliveryService(createDefaultNotificationChannels(), stateStore, {
     onError: (targetId, message) => {
       console.error(`alert delivery error for target "${targetId}": ${message}`);
     },
@@ -381,16 +390,104 @@ async function startMonitoring(
   alertDelivery.restorePendingDeliveries(repository.loadPendingDeliveries());
 
   const checkTarget = createDispatcher({ logMonitor, hostMonitor });
+  const initialPausedIds = repository.loadPausedTargetIds();
+  const initialAllPaused = repository.loadGlobalPause();
 
-  const scheduler = new Scheduler(config.targets, checkTarget, {
-    onResult: (target, result) =>
-      processCheckResult(stateStore, alertDelivery, targetsById, target, result, new Date(), repository),
-    onCheckError: handleCheckError,
+  const scheduler = new Scheduler(
+    activeTargets,
+    checkTarget,
+    {
+      onResult: (target, result) =>
+        processCheckResult(stateStore, alertDelivery, getActiveUnpausedTargets(), target, result, new Date(), repository),
+      onCheckError: handleCheckError,
+    },
+    initialPausedIds,
+    initialAllPaused
+  );
+
+  const getActiveUnpausedTargets = (): Map<string, Target> => {
+    if (scheduler.isAllPaused()) {
+      return new Map();
+    }
+    const filtered = new Map<string, Target>();
+    for (const [id, target] of targetsById.entries()) {
+      if (!scheduler.isTargetPaused(id)) {
+        filtered.set(id, target);
+      }
+    }
+    return filtered;
+  };
+
+  const controller: MonitoringController = {
+    getTargets: () => activeTargets,
+    isAllPaused: () => scheduler.isAllPaused(),
+    isTargetPaused: (targetId) => scheduler.isTargetPaused(targetId),
+    pauseAll: (actorUserId) => {
+      const changed = scheduler.pauseAll();
+      if (changed) {
+        const pausedAt = new Date();
+        runSafePersistenceWrite("global_pause:true", () => {
+          repository.saveGlobalPause(true, actorUserId, pausedAt);
+        });
+        for (const target of activeTargets) {
+          runSafePersistenceWrite(`pause:${target.id}`, () => {
+            repository.savePausedTarget(target.id, true, pausedAt, actorUserId);
+          });
+        }
+      }
+      return changed;
+    },
+    resumeAll: () => {
+      const changed = scheduler.resumeAll();
+      if (changed) {
+        runSafePersistenceWrite("global_pause:false", () => {
+          repository.saveGlobalPause(false);
+          repository.clearAllPausedTargets();
+        });
+      }
+      return changed;
+    },
+    pauseTarget: (targetId, actorUserId) => {
+      const changed = scheduler.pauseTarget(targetId);
+      if (changed) {
+        runSafePersistenceWrite(`pause:${targetId}`, () => {
+          repository.savePausedTarget(targetId, true, new Date(), actorUserId);
+        });
+      }
+      return changed;
+    },
+    resumeTarget: (targetId) => {
+      const changed = scheduler.resumeTarget(targetId);
+      if (changed) {
+        runSafePersistenceWrite(`resume:${targetId}`, () => {
+          repository.savePausedTarget(targetId, false);
+        });
+      }
+      return changed;
+    },
+  };
+
+  const configReloader = new ConfigReloader({
+    configPath,
+    initialConfig,
+    onReload: (nextConfig) => {
+      activeTargets = [...nextConfig.targets];
+      targetsById.clear();
+      for (const target of activeTargets) {
+        targetsById.set(target.id, target);
+      }
+      scheduler.updateTargets(activeTargets);
+      const nextEnabledCount = activeTargets.filter((target) => target.enabled).length;
+      console.log(`reloaded configuration: ${activeTargets.length} target(s), ${nextEnabledCount} enabled`);
+    },
+    onError: (message) => {
+      console.error(message);
+    },
   });
 
   const keepAliveHandle = keepProcessAlive();
   const retryTimer = setInterval(() => {
-    void alertDelivery.retryDueDeliveries(targetsById).catch((error) => {
+    void alertDelivery.retryDueDeliveries(getActiveUnpausedTargets()).catch((error) => {
       console.error(`unexpected error retrying pending alerts: ${getErrorMessage(error)}`);
     });
   }, RETRY_POLL_INTERVAL_MS);
@@ -410,6 +507,7 @@ async function startMonitoring(
     }
     isShuttingDown = true;
     console.log(`received ${signal}, shutting down`);
+    configReloader.stop();
     clearInterval(pruneTimer);
     clearInterval(retryTimer);
     clearInterval(keepAliveHandle);
@@ -423,6 +521,11 @@ async function startMonitoring(
 
   process.on("SIGTERM", () => void shutdown("SIGTERM"));
   process.on("SIGINT", () => void shutdown("SIGINT"));
+  if (process.platform !== "win32") {
+    process.on("SIGHUP", () => {
+      configReloader.reloadNow();
+    });
+  }
 
   if (httpConfig) {
     try {
@@ -431,7 +534,7 @@ async function startMonitoring(
         host: httpConfig.host,
         trustProxy: httpConfig.trustProxy,
         monitorName,
-        getTargets: () => config.targets,
+        getTargets: () => activeTargets,
         stateStore,
         repository,
       });
@@ -447,11 +550,25 @@ async function startMonitoring(
   }
 
   scheduler.start();
-  void alertDelivery.retryDueDeliveries(targetsById).catch((error) => {
+  try {
+    configReloader.start();
+  } catch (error) {
+    console.error(`configuration file watcher unavailable, hot-reload via fs.watch disabled: ${getErrorMessage(error)}`);
+  }
+  void alertDelivery.retryDueDeliveries(getActiveUnpausedTargets()).catch((error) => {
     console.error(`unexpected error retrying restored pending alerts: ${getErrorMessage(error)}`);
   });
 
-  discordClient = await maybeStartDiscordBot(monitorName, config, stateStore);
+  discordClient = await maybeStartDiscordBot(
+    monitorName,
+    () => activeTargets,
+    stateStore,
+    controller,
+    () => ({
+      allPaused: scheduler.isAllPaused(),
+      pausedTargetIds: scheduler.getPausedTargetIds(),
+    })
+  );
 }
 
 async function main(): Promise<void> {
@@ -460,7 +577,8 @@ async function main(): Promise<void> {
 
   console.log(`${monitorName} starting in ${environment} mode`);
 
-  const config = loadConfigOrExit();
+  const configPath = resolveDefaultConfigPath();
+  const config = loadConfigOrExit(configPath);
   let retentionDays: number;
   let httpConfig: HttpServerConfig | undefined;
   try {
@@ -475,7 +593,7 @@ async function main(): Promise<void> {
   const openedDb = openDatabaseOrExit(dbPath);
   console.log(`SQLite storage ready at ${openedDb.path} (schema v${openedDb.schemaVersion}, retention ${retentionDays}d)`);
 
-  await startMonitoring(monitorName, config, openedDb, retentionDays, httpConfig);
+  await startMonitoring(monitorName, config, configPath, openedDb, retentionDays, httpConfig);
 }
 
 const isMainModule = process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href;

@@ -26,7 +26,9 @@ interface TargetCommon {
   recoveryThreshold: number;
   cooldownSeconds: number;
   discordChannelId?: string;
-  discordWebhookEnv: string;
+  discordWebhookEnv?: string;
+  telegramBotTokenEnv?: string;
+  telegramChatIdEnv?: string;
 }
 
 export interface HttpTarget extends TargetCommon {
@@ -118,17 +120,21 @@ function optionalPercentage(value: unknown, context: string): number | undefined
   if (value === undefined) {
     return undefined;
   }
-  if (typeof value !== "number" || value <= 0 || value > 100) {
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0 || value > 100) {
     throw new ConfigValidationError(`${context} must be a number greater than 0 and less than or equal to 100`);
   }
   return value;
 }
 
 function requireUrlString(value: string, context: string): string {
+  let parsed: URL;
   try {
-    new URL(value);
+    parsed = new URL(value);
   } catch {
     throw new ConfigValidationError(`${context} must be a valid URL`);
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new ConfigValidationError(`${context} must use http:// or https:// protocol`);
   }
   return value;
 }
@@ -157,6 +163,22 @@ function parseTargetCommon(
   defaultPublic: boolean,
   context: string
 ): TargetCommon {
+  const discordWebhookEnv = optionalString(record.discordWebhookEnv, `${context}.discordWebhookEnv`);
+  const telegramBotTokenEnv = optionalString(record.telegramBotTokenEnv, `${context}.telegramBotTokenEnv`);
+  const telegramChatIdEnv = optionalString(record.telegramChatIdEnv, `${context}.telegramChatIdEnv`);
+
+  if ((telegramBotTokenEnv && !telegramChatIdEnv) || (!telegramBotTokenEnv && telegramChatIdEnv)) {
+    throw new ConfigValidationError(
+      `${context} must define both "telegramBotTokenEnv" and "telegramChatIdEnv" when configuring Telegram`
+    );
+  }
+
+  if (!discordWebhookEnv && !telegramBotTokenEnv) {
+    throw new ConfigValidationError(
+      `${context} must define at least one notification channel ("discordWebhookEnv" or Telegram credentials)`
+    );
+  }
+
   return {
     id: requireString(record.id, `${context}.id`),
     name: requireString(record.name, `${context}.name`),
@@ -184,7 +206,9 @@ function parseTargetCommon(
       `${context}.cooldownSeconds`
     ),
     discordChannelId: optionalString(record.discordChannelId, `${context}.discordChannelId`),
-    discordWebhookEnv: requireString(record.discordWebhookEnv, `${context}.discordWebhookEnv`),
+    discordWebhookEnv,
+    telegramBotTokenEnv,
+    telegramChatIdEnv,
   };
 }
 

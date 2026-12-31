@@ -8,7 +8,7 @@ export type LogCheckResult = CheckResult<LogCheckMetadata>;
 
 export interface LogReadState {
   offset: number;
-  inode: number;
+  inode: string;
   tailBytesHex: string;
   tailLength: number;
   wasMissing?: boolean;
@@ -180,48 +180,51 @@ export class LogMonitor {
     }
 
     try {
-      const stats = await handle.stat();
+      const stats = await handle.stat({ bigint: true });
       if (!stats.isFile()) {
         return buildResult(false, "log path is not a regular file", { matchCount: 0 }, true);
       }
 
+      const fileSize = Number(stats.size);
+      const inode = stats.ino.toString();
+
       if (previous === undefined) {
-        const fingerprint = await readTailFingerprint(handle, stats.size);
+        const fingerprint = await readTailFingerprint(handle, fileSize);
         this.saveState(target.id, {
-          offset: stats.size,
-          inode: stats.ino,
+          offset: fileSize,
+          inode,
           tailBytesHex: fingerprint.tailBytesHex,
           tailLength: fingerprint.tailLength,
         });
         return buildResult(true, undefined, { matchCount: 0 });
       }
 
-      const rotatedByInode = previous.inode !== stats.ino;
-      const truncated = stats.size < previous.offset;
+      const rotatedByInode = previous.inode !== inode;
+      const truncated = fileSize < previous.offset;
       const rotatedByMissing = previous.wasMissing === true;
       const rotatedByFingerprint =
         !rotatedByInode && !truncated && !rotatedByMissing ? await hasTailChanged(handle, previous) : false;
 
       const startOffset = rotatedByInode || truncated || rotatedByMissing || rotatedByFingerprint ? 0 : previous.offset;
 
-      if (stats.size <= startOffset) {
+      if (fileSize <= startOffset) {
         const fingerprint = await readTailFingerprint(handle, startOffset);
         this.saveState(target.id, {
           offset: startOffset,
-          inode: stats.ino,
+          inode,
           tailBytesHex: fingerprint.tailBytesHex,
           tailLength: fingerprint.tailLength,
         });
         return buildResult(true, undefined, { matchCount: 0 });
       }
 
-      const readResult = await readNewLinesFromHandle(handle, startOffset, stats.size);
+      const readResult = await readNewLinesFromHandle(handle, startOffset, fileSize);
       const nextOffset = startOffset + readResult.bytesRead;
       const fingerprint = await readTailFingerprint(handle, nextOffset);
 
       this.saveState(target.id, {
         offset: nextOffset,
-        inode: stats.ino,
+        inode,
         tailBytesHex: fingerprint.tailBytesHex,
         tailLength: fingerprint.tailLength,
       });

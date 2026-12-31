@@ -104,19 +104,30 @@ function formatSslLine(state: MonitorState | undefined): string {
   return "SSL · valid";
 }
 
+export interface StatusPauseInfo {
+  allPaused?: boolean;
+  pausedTargetIds?: ReadonlySet<string>;
+}
+
 export function buildStatusResponse(
   monitorName: string,
   targets: Target[],
   stateStore: StateStore,
-  now: Date = new Date()
+  now: Date = new Date(),
+  pauseInfo?: StatusPauseInfo
 ): string {
   const enabledTargets = targets.filter((target) => target.enabled);
+  const header = pauseInfo?.allPaused ? `${monitorName} (PAUSED)` : monitorName;
 
   if (enabledTargets.length === 0) {
-    return `${monitorName}\n\nNo targets configured.`;
+    return `${header}\n\nNo targets configured.`;
   }
 
   const lines = enabledTargets.map((target) => {
+    const isPaused = Boolean(pauseInfo?.allPaused || pauseInfo?.pausedTargetIds?.has(target.id));
+    if (isPaused) {
+      return `⏸️ ${target.name}\nPAUSED · checks and alerts suspended`;
+    }
     const state = stateStore.getState(target.id);
     const emoji = statusEmoji(target, state);
     const detail =
@@ -128,5 +139,5 @@ export function buildStatusResponse(
     return `${emoji} ${target.name}\n${detail}`;
   });
 
-  return `${monitorName}\n\n${lines.join("\n\n")}`;
+  return `${header}\n\n${lines.join("\n\n")}`;
 }
