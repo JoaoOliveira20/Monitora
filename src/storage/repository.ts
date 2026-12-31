@@ -30,6 +30,18 @@ export interface UptimeSummary {
   averageLatencyMs: number | null;
 }
 
+export interface DailyUptimeBucket {
+  dayStartMs: number;
+  totalChecks: number;
+  successfulChecks: number;
+}
+
+export interface LatencyPoint {
+  checkedAt: Date;
+  durationMs: number;
+  success: boolean;
+}
+
 export interface IncidentRecord {
   id: number;
   targetId: string;
@@ -375,6 +387,104 @@ export class PersistenceRepository {
     return { totalChecks, successfulChecks, uptimePercent, averageLatencyMs };
   }
 
+  getDailyUptimeBuckets(targetId: string, days: number = 30, now: Date = new Date()): DailyUptimeBucket[] {
+    const safeDays = Math.max(1, Math.min(90, Math.floor(days)));
+    const todayUtcStartMs = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
+    const startMs = todayUtcStartMs - (safeDays - 1) * MS_PER_DAY;
+
+    const rows = this.db
+      .prepare(
+        `SELECT
+           CAST((checked_at / 86400000) AS INTEGER) * 86400000 AS day_start_ms,
+           COUNT(*) AS total_checks,
+           COALESCE(SUM(CASE WHEN success = 1 THEN 1 ELSE 0 END), 0) AS successful_checks
+         FROM check_history
+         WHERE target_id = ? AND checked_at >= ? AND is_check_error = 0
+         GROUP BY day_start_ms
+         ORDER BY day_start_ms ASC`
+      )
+      .all(targetId, startMs) as Record<string, unknown>[];
+
+    const byDay = new Map<number, { totalChecks: number; successfulChecks: number }>();
+    for (const row of rows) {
+      byDay.set(Number(row.day_start_ms), {
+        totalChecks: Number(row.total_checks ?? 0),
+        successfulChecks: Number(row.successful_checks ?? 0),
+      });
+    }
+
+    const buckets: DailyUptimeBucket[] = [];
+    for (let index = 0; index < safeDays; index++) {
+      const dayStartMs = startMs + index * MS_PER_DAY;
+      const stats = byDay.get(dayStartMs);
+      buckets.push({
+        dayStartMs,
+        totalChecks: stats?.totalChecks ?? 0,
+        successfulChecks: stats?.successfulChecks ?? 0,
+      });
+    }
+
+    return buckets;
+  }
+
+  getLatencySeries(targetId: string, since: Date, maxPoints: number = 120, now: Date = new Date()): LatencyPoint[] {
+    const safeMax = Math.max(1, Math.min(500, Math.floor(maxPoints)));
+    const sinceMs = since.getTime();
+    const nowMs = Math.max(sinceMs + 1, now.getTime());
+
+    const countRow = this.db
+      .prepare(
+        `SELECT COUNT(*) AS total
+         FROM check_history
+         WHERE target_id = ? AND checked_at >= ? AND checked_at <= ? AND is_check_error = 0`
+      )
+      .get(targetId, sinceMs, nowMs) as { total?: number } | undefined;
+
+    const total = Number(countRow?.total ?? 0);
+    if (total === 0) {
+      return [];
+    }
+
+    if (total <= safeMax) {
+      const rows = this.db
+        .prepare(
+          `SELECT checked_at, duration_ms, success
+           FROM check_history
+           WHERE target_id = ? AND checked_at >= ? AND checked_at <= ? AND is_check_error = 0
+           ORDER BY checked_at ASC`
+        )
+        .all(targetId, sinceMs, nowMs) as Record<string, unknown>[];
+
+      return rows.map((row) => ({
+        checkedAt: new Date(Number(row.checked_at)),
+        durationMs: Number(row.duration_ms),
+        success: row.success === 1,
+      }));
+    }
+
+    const bucketWidthMs = Math.max(1, Math.ceil((nowMs - sinceMs) / safeMax));
+    const rows = this.db
+      .prepare(
+        `SELECT
+           CAST(((checked_at - ?) / ?) AS INTEGER) AS bucket_index,
+           CAST(AVG(checked_at) AS INTEGER) AS avg_checked_at,
+           CAST(ROUND(AVG(duration_ms)) AS INTEGER) AS avg_duration_ms,
+           MIN(success) AS all_success
+         FROM check_history
+         WHERE target_id = ? AND checked_at >= ? AND checked_at <= ? AND is_check_error = 0
+         GROUP BY bucket_index
+         ORDER BY bucket_index ASC
+         LIMIT ?`
+      )
+      .all(sinceMs, bucketWidthMs, targetId, sinceMs, nowMs, safeMax) as Record<string, unknown>[];
+
+    return rows.map((row) => ({
+      checkedAt: new Date(Number(row.avg_checked_at)),
+      durationMs: Number(row.avg_duration_ms),
+      success: row.all_success === 1,
+    }));
+  }
+
   openIncident(targetId: string, startedAt: Date, error?: string): void {
     const existingOpen = this.db
       .prepare("SELECT id FROM incidents WHERE target_id = ? AND status = 'open' LIMIT 1")
@@ -407,6 +517,32 @@ export class PersistenceRepository {
     this.db
       .prepare("UPDATE incidents SET status = 'resolved', resolved_at = ?, downtime_ms = ? WHERE id = ?")
       .run(resolvedAt.getTime(), computedDowntime, openIncident.id);
+  }
+
+  getRecentIncidentsForTargets(targetIds: string[], limit: number = 50): IncidentRecord[] {
+    if (targetIds.length === 0) {
+      return [];
+    }
+    const placeholders = targetIds.map(() => "?").join(", ");
+    const rows = this.db
+      .prepare(
+        `SELECT id, target_id, status, started_at, resolved_at, downtime_ms, error
+         FROM incidents
+         WHERE target_id IN (${placeholders})
+         ORDER BY started_at DESC
+         LIMIT ?`
+      )
+      .all(...targetIds, limit) as Record<string, unknown>[];
+
+    return rows.map((row) => ({
+      id: Number(row.id),
+      targetId: String(row.target_id),
+      status: row.status === "open" ? "open" : "resolved",
+      startedAt: new Date(Number(row.started_at)),
+      resolvedAt: fromEpochMs(row.resolved_at),
+      downtimeMs: typeof row.downtime_ms === "number" ? row.downtime_ms : undefined,
+      error: typeof row.error === "string" ? row.error : undefined,
+    }));
   }
 
   getRecentIncidents(limit: number = 50, targetId?: string): IncidentRecord[] {

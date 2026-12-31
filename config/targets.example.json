@@ -13,6 +13,7 @@
       "name": "Example Website",
       "type": "http",
       "enabled": false,
+      "public": true,
       "url": "https://example.com",
       "discordWebhookEnv": "DISCORD_WEBHOOK_MAIN"
     },
@@ -21,6 +22,7 @@
       "name": "Example Internal API",
       "type": "http",
       "enabled": false,
+      "public": false,
       "urlEnv": "EXAMPLE_INTERNAL_API_URL",
       "method": "GET",
       "discordWebhookEnv": "DISCORD_WEBHOOK_MAIN"

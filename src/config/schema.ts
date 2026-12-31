@@ -19,6 +19,7 @@ interface TargetCommon {
   id: string;
   name: string;
   enabled: boolean;
+  public?: boolean;
   intervalSeconds: number;
   timeoutMs: number;
   failureThreshold: number;
@@ -136,11 +137,24 @@ function parseTargetDefaults(raw: unknown): TargetDefaults {
   };
 }
 
-function parseTargetCommon(record: JsonRecord, defaults: TargetDefaults, context: string): TargetCommon {
+function optionalBoolean(value: unknown, fallback: boolean, context: string): boolean {
+  if (value === undefined) {
+    return fallback;
+  }
+  return requireBoolean(value, context);
+}
+
+function parseTargetCommon(
+  record: JsonRecord,
+  defaults: TargetDefaults,
+  defaultPublic: boolean,
+  context: string
+): TargetCommon {
   return {
     id: requireString(record.id, `${context}.id`),
     name: requireString(record.name, `${context}.name`),
     enabled: requireBoolean(record.enabled, `${context}.enabled`),
+    public: optionalBoolean(record.public, defaultPublic, `${context}.public`),
     intervalSeconds: resolvePositiveIntegerWithDefault(
       record.intervalSeconds,
       defaults.intervalSeconds,
@@ -234,7 +248,8 @@ function parseTarget(raw: unknown, defaults: TargetDefaults, index: number): Tar
   const context = `targets[${index}]`;
   const record = asRecord(raw, context);
   const type = requireString(record.type, `${context}.type`);
-  const common = parseTargetCommon(record, defaults, context);
+  const defaultPublic = type === "http" && record.urlEnv === undefined;
+  const common = parseTargetCommon(record, defaults, defaultPublic, context);
 
   switch (type) {
     case "http":

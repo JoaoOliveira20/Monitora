@@ -48,6 +48,13 @@ O Monitora persiste estado dos alvos, histórico de checagens, incidentes, posi�
 - `MONITORA_DB_PATH`: caminho do arquivo `.db` (padrão local: `data/monitora.db`; padrão no Docker: `/app/data/monitora.db`, montado em volume nomeado `monitora_data` com permissão para o usuário `node`).
 - `MONITORA_HISTORY_RETENTION_DAYS`: retenção do histórico de checagens e chaves de deduplicação em dias (padrão: `35` dias, cobrindo estatísticas de 24h, 7d e 30d com margem; incidentes resolvidos são mantidos por no mínimo 90 dias). Registros expirados são limpos automaticamente na inicialização e periodicamente a cada 6 horas.
 
+## API HTTP e Página Pública de Status
+
+- `HTTP_PORT`: quando definida (1–65535), habilita a API HTTP somente leitura (`/health`, `/api/status`, `/api/services/:id/latency`, `/api/incidents`) e a página pública de status (`/`). Quando vazia fora do Docker, o serviço continua headless.
+- `HTTP_HOST`: interface de bind (padrão `127.0.0.1` localmente e `0.0.0.0` dentro do container Docker com publicação restrita a `127.0.0.1` no Compose).
+- `HTTP_TRUST_PROXY`: defina como `true` apenas se o Monitora estiver atrás de um reverse proxy confiável (Nginx/Caddy/Traefik) para resolução do IP no rate limit.
+- Campo `public` por target em `config/targets.json`: opcional (`true` por padrão para `http`, `false` por padrão para `log` e `host`). A API pública nunca expõe URLs internas, linhas de log, erros detalhados, stack traces ou variáveis de ambiente.
+
 ## Regra de manutenção dos arquivos de exemplo
 
 `config/targets.example.json` e `.env.example` **não são arquivos descartáveis** — são parte da API pública/contrato de configuração do projeto, no mesmo nível que o código.

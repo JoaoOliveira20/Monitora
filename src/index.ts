@@ -7,6 +7,7 @@ import { loadTargetsConfig } from "./config/loader.js";
 import type { MonitoraConfig, Target } from "./config/schema.js";
 import { startDiscordBot } from "./discord/bot.js";
 import { sendAlertToDiscord } from "./discord/notifier.js";
+import { startHttpStatusServer, type RunningHttpServer } from "./http/server.js";
 import { LogMonitor } from "./logs/log-monitor.js";
 import { AlertDeliveryService } from "./monitoring/alert-delivery.js";
 import {
@@ -33,6 +34,28 @@ export function resolveMonitorName(env: NodeJS.ProcessEnv): string {
 
 export function resolveDatabasePath(env: NodeJS.ProcessEnv): string {
   return env.MONITORA_DB_PATH || resolve(process.cwd(), "data/monitora.db");
+}
+
+export interface HttpServerConfig {
+  port: number;
+  host: string;
+  trustProxy: boolean;
+}
+
+export function resolveHttpServerConfig(env: NodeJS.ProcessEnv): HttpServerConfig | undefined {
+  const rawPort = env.HTTP_PORT;
+  if (!rawPort) {
+    return undefined;
+  }
+  const port = Number(rawPort);
+  if (!Number.isInteger(port) || port < 1 || port > 65_535) {
+    throw new Error("HTTP_PORT must be an integer between 1 and 65535");
+  }
+  return {
+    port,
+    host: env.HTTP_HOST || "127.0.0.1",
+    trustProxy: env.HTTP_TRUST_PROXY === "true",
+  };
 }
 
 export function resolveHistoryRetentionDays(env: NodeJS.ProcessEnv): number {
@@ -225,7 +248,8 @@ async function startMonitoring(
   monitorName: string,
   config: MonitoraConfig,
   openedDb: OpenedDatabase,
-  retentionDays: number
+  retentionDays: number,
+  httpConfig: HttpServerConfig | undefined
 ): Promise<void> {
   const enabledCount = config.targets.filter((target) => target.enabled).length;
   console.log(`loaded ${config.targets.length} target(s), ${enabledCount} enabled`);
@@ -313,6 +337,7 @@ async function startMonitoring(
   }, PRUNE_INTERVAL_MS);
 
   let discordClient: Client | undefined;
+  let httpServer: RunningHttpServer | undefined;
   let isShuttingDown = false;
 
   const shutdown = async (signal: NodeJS.Signals): Promise<void> => {
@@ -326,6 +351,7 @@ async function startMonitoring(
     clearInterval(keepAliveHandle);
     await scheduler.stop();
     await alertDelivery.stop();
+    await httpServer?.close();
     await discordClient?.destroy();
     openedDb.close();
     process.exit(0);
@@ -334,10 +360,33 @@ async function startMonitoring(
   process.on("SIGTERM", () => void shutdown("SIGTERM"));
   process.on("SIGINT", () => void shutdown("SIGINT"));
 
+  if (httpConfig) {
+    try {
+      httpServer = await startHttpStatusServer({
+        port: httpConfig.port,
+        host: httpConfig.host,
+        trustProxy: httpConfig.trustProxy,
+        monitorName,
+        getTargets: () => config.targets,
+        stateStore,
+        repository,
+      });
+      console.log(`HTTP status server listening on http://${httpServer.host}:${httpServer.port}`);
+    } catch (error) {
+      clearInterval(pruneTimer);
+      clearInterval(retryTimer);
+      clearInterval(keepAliveHandle);
+      openedDb.close();
+      console.error(`failed to start HTTP status server: ${getErrorMessage(error)}`);
+      process.exit(1);
+    }
+  }
+
   scheduler.start();
   void alertDelivery.retryDueDeliveries(targetsById).catch((error) => {
     console.error(`unexpected error retrying restored pending alerts: ${getErrorMessage(error)}`);
   });
+
   discordClient = await maybeStartDiscordBot(monitorName, config, stateStore);
 }
 
@@ -349,8 +398,10 @@ async function main(): Promise<void> {
 
   const config = loadConfigOrExit();
   let retentionDays: number;
+  let httpConfig: HttpServerConfig | undefined;
   try {
     retentionDays = resolveHistoryRetentionDays(process.env);
+    httpConfig = resolveHttpServerConfig(process.env);
   } catch (error) {
     console.error(`invalid configuration: ${getErrorMessage(error)}`);
     process.exit(1);
@@ -360,7 +411,7 @@ async function main(): Promise<void> {
   const openedDb = openDatabaseOrExit(dbPath);
   console.log(`SQLite storage ready at ${openedDb.path} (schema v${openedDb.schemaVersion}, retention ${retentionDays}d)`);
 
-  await startMonitoring(monitorName, config, openedDb, retentionDays);
+  await startMonitoring(monitorName, config, openedDb, retentionDays, httpConfig);
 }
 
 const isMainModule = process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href;
