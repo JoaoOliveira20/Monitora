@@ -169,6 +169,7 @@ html, body {
   font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   line-height: 1.5;
   min-height: 100vh;
+  overflow-x: hidden;
 }
 
 .sr-only {
@@ -398,6 +399,7 @@ html, body {
   align-items: flex-start;
   justify-content: space-between;
   gap: 16px;
+  flex-wrap: wrap;
   margin-bottom: 18px;
 }
 
@@ -732,9 +734,25 @@ html, body {
     padding: 18px 14px 36px;
   }
 
+  .hero-card {
+    padding: 18px;
+  }
+
+  .panel {
+    padding: 16px;
+  }
+
+  .service-card {
+    padding: 14px;
+  }
+
   .hero-stats {
-    grid-template-columns: repeat(2, minmax(110px, 1fr));
+    grid-template-columns: repeat(2, minmax(0, 1fr));
     width: 100%;
+  }
+
+  .control-select {
+    max-width: 100%;
   }
 
   .uptime-bars {

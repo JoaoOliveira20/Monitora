@@ -1,159 +1,156 @@
 <p align="center">
-  <img src="docs/images/monitora-cover.svg" alt="Conceptual illustration of Monitora: a central node connected to monitored services, with one service in an alert state sending a notification" width="720">
+  <img src="docs/images/monitora-cover.svg" alt="Monitora conceptual overview: central monitoring engine observing services and dispatching alerts" width="680">
 </p>
 
 <h1 align="center">Monitora</h1>
 
 <p align="center">
-  A small, configurable monitoring service that checks web services, log files and host metrics, tracks their state, and sends alerts to Discord when something changes.
+  A resilient, zero-bloat monitoring service built with Node.js 22, strict TypeScript, native SQLite persistence, multi-channel alerting (Discord &amp; Telegram), and a built-in public status page.
 </p>
 
-<p align="center">
-  <sub>The illustration above is conceptual artwork. Monitora has no graphical interface; it runs as a headless service.</sub>
-</p>
+---
 
 ## Table of contents
 
 - [Overview](#overview)
+- [Public status page](#public-status-page)
 - [Features](#features)
 - [Architecture](#architecture)
-- [How it works](#how-it-works)
 - [Tech stack](#tech-stack)
-- [Project structure](#project-structure)
-- [Getting started](#getting-started)
+- [Requirements](#requirements)
+- [Installation and execution](#installation-and-execution)
 - [Configuration](#configuration)
-- [Development and validation](#development-and-validation)
-- [Security](#security)
-- [Current status and limitations](#current-status-and-limitations)
+- [Alert channels](#alert-channels)
+- [SQLite persistence and retention](#sqlite-persistence-and-retention)
+- [Known limitations](#known-limitations)
+- [Technical summary](#technical-summary)
 - [Documentation](#documentation)
+
+---
 
 ## Overview
 
-Monitora watches a list of targets that you define in a single JSON file. Each target is checked on its own schedule, the result updates that target's state (`UNKNOWN`, `UP` or `DOWN`), and relevant changes are reported to a Discord channel through a webhook. Adding or removing a monitored service means editing the configuration, not the code.
+Monitora watches web endpoints, TLS certificates, log files, and host metrics defined declaratively in a single JSON configuration file (`config/targets.json`). Each target runs in its own isolated loop, persists state and history in local SQLite, dispatches deduplicated alerts with retries to Discord and/or Telegram, and optionally exposes a hardened read-only HTTP API and responsive public status page.
 
-It is meant for small setups, such as a personal server, a side project or a handful of internal services, where a full monitoring stack would be more than needed. It runs in Docker, so Node.js does not need to be installed on the machine that hosts it.
+It is engineered for personal infrastructure, side projects, and small teams that need genuine reliability (crash recovery, log rotation handling, retry queues, TLS expiration warnings, and public uptime visibility) without deploying a heavy Prometheus + Alertmanager + Grafana + Postgres stack.
 
-Monitora is a personal project in active development. It covers the scope originally planned for it (see [Current status and limitations](#current-status-and-limitations)), but it has not been hardened for large-scale production use.
+---
+
+## Public status page
+
+Monitora includes an optional, self-contained public status page powered by a read-only `node:http` API (`GET /`, `GET /api/status`, `GET /api/services/:id/latency`, `GET /api/incidents`). It displays overall system health, per-service 24h / 7d / 30d uptime metrics, 30-day daily availability bars, an interactive SVG response-latency chart, and sanitized incident history — with zero external CDNs and strict server-side sanitization so internal URLs, logs, errors, and tokens are never exposed.
+
+### Desktop view
+
+<p align="center">
+  <img src="docs/images/status-page-desktop.png" alt="Monitora live public status page on desktop showing system health, 30-day uptime bars, response latency chart, and incident history" width="820">
+</p>
+
+### Mobile view
+
+<p align="center">
+  <img src="docs/images/status-page-mobile.png" alt="Monitora live public status page on mobile showing responsive stacked KPI cards, service availability bars, and latency chart" width="360">
+</p>
+
+<sub>Captured directly from a running Monitora instance serving real SQLite-backed data via headless Chromium.</sub>
+
+---
 
 ## Features
 
-**Monitoring**
+### Monitoring engines
 
-- **HTTP checks**: a target is healthy when it answers with a 2xx or 3xx status within the timeout. Redirects are not followed. 4xx and 5xx responses, timeouts, DNS failures, refused connections and TLS errors count as failures.
-- **Log checks**: reads a log file incrementally and looks for configurable substring patterns in new lines. It handles file rotation, truncation and re-creation.
-- **Host checks**: reads CPU, memory and disk usage from a [Node Exporter](https://github.com/prometheus/node_exporter) and compares them to configurable thresholds. A Node Exporter service is included in `docker-compose.yml`.
+- **HTTP monitoring (`http`)**: Checks `http://` and `https://` endpoints without following redirects (`2xx`/`3xx` healthy), cancels unread response bodies, enforces per-target timeouts, and sanitizes connection/DNS/TLS errors.
+- **SSL certificate monitoring (`ssl`)**: Inspects live TLS certificates and chains via `node:tls`, tracks expiration dates with configurable warning lead time (`warnDaysBeforeExpiry`), sends at most one alert per day per target/condition (persisted in SQLite), detects renewals (`SSL_RECOVERED`), and separates transport failures (`CHECK_ERROR`) from actual certificate issues (`expiring_soon`, `expired`, `invalid`).
+- **Incremental log monitoring (`log`)**: Reads only newly appended bytes (capped per cycle), persists offsets in SQLite, detects rotation and `copytruncate` using both 64-bit string inodes and a 64-byte tail fingerprint (handling Linux inode reuse safely), and matches configurable substring patterns.
+- **Host metrics monitoring (`host`)**: Scrapes Prometheus Node Exporter `/metrics` for CPU, memory, and disk usage against configurable thresholds, persisting CPU counter baselines in SQLite so calculations survive restarts.
 
-**State and alerting**
+### State management and alerting reliability
 
-- A per-target state machine (`UNKNOWN`, `UP`, `DOWN`) with configurable failure and recovery thresholds for HTTP and host targets.
-- Downtime is calculated and reported when a target recovers.
-- Alerts are sent to Discord as embeds through webhooks, with a cooldown so a persistent problem does not flood the channel. Recovery notifications are sent separately and are not delayed by the cooldown.
-- Each target chooses its own webhook through an environment variable name, so different targets can notify different channels.
+- **Accurate outage tracking**: Per-target state machine (`UNKNOWN`, `UP`, `DOWN`) with configurable `failureThreshold` and `recoveryThreshold`. Records `firstFailureAt` on the initial failure so reported recovery downtime reflects true outage duration.
+- **Check errors vs. service outages**: Missing log files, permission errors, unreachable Node Exporter instances, and TLS transport failures emit dedicated `CHECK_ERROR` and `CHECK_RECOVERED` alerts instead of false `DOWN`, `HOST_THRESHOLD`, or `LOG_MATCH` notifications.
+- **Log cooldown accumulation**: Log matches occurring during cooldown are accumulated per pattern and flushed as a structured cooldown summary (`LOG_MATCH` with `isCooldownSummary: true`) when the cooldown window expires, preventing silent event loss.
+- **Reliable multi-channel alert delivery**: Independent delivery queues for **Discord** and optional **Telegram** with exponential backoff (`1s → 2s → 4s`), HTTP `429 Retry-After` handling, fail-fast on permanent errors (`400`/`401`/`403`/`404`), deduplication, opposite-event cancellation (`DOWN`↔`RECOVERED`), and SQLite queue persistence across restarts.
 
-**Discord bot (optional)**
+### Operations, control, and developer experience
 
-- A `/status` slash command that replies with the last known state of every enabled target. It reads in-memory state and does not run any new check. If the bot credentials are not set, Monitora runs normally without it.
+- **Configuration hot-reload**: Watches `config/targets.json` (plus `SIGHUP`), validates changes completely before applying, keeps the previous valid config on error, and updates target loops differentially without restarting unrelated targets.
+- **Optional Discord bot**: Provides `/status` (instant snapshot from state store) plus `/pause` and `/resume` (persisted in SQLite, restricted to Discord users with `ManageGuild` permission and audit-logged).
+- **Hardened Docker & CI**: Multi-stage Alpine `Dockerfile` running as non-root `USER node`, SQLite named volume, Docker `HEALTHCHECK`, graceful `SIGTERM`/`SIGINT` shutdown, and GitHub Actions CI (`typecheck`, `test`, `build`).
 
-**Configuration and operations**
-
-- Targets, defaults and thresholds live in `config/targets.json`, validated at startup with clear error messages. Invalid configuration stops the process instead of failing silently.
-- Secrets stay in environment variables. The configuration file only references their names.
-- Each target runs in its own loop, with no overlapping checks, and a failing check never stops the others.
-- Graceful shutdown on `SIGTERM` and `SIGINT`.
+---
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-    config[("config/targets.json")] --> loader["Config loader<br/>and schema validation"]
-    loader --> scheduler["Scheduler<br/>one loop per enabled target"]
+    config[("config/targets.json")] --> loader["Config Loader &<br/>Schema Validator"]
+    reloader["Config Reloader<br/>(watch + SIGHUP)"] --> loader
+    loader --> scheduler["Scheduler<br/>(isolated target loops)"]
     scheduler --> dispatcher["Dispatcher"]
-    dispatcher --> http["HTTP monitor"]
-    dispatcher --> log["Log monitor"]
-    dispatcher --> host["Host monitor"]
+    dispatcher --> http["HTTP Monitor"]
+    dispatcher --> ssl["SSL Monitor"]
+    dispatcher --> log["Log Monitor"]
+    dispatcher --> host["Host Monitor"]
     host -. "HTTP /metrics" .-> exporter[("Node Exporter")]
-    http --> store["State store"]
+    http --> store["State Store"]
+    ssl --> store
     log --> store
     host --> store
-    store --> policy["Alert policy<br/>thresholds, cooldown"]
-    policy --> notifier["Discord notifier<br/>webhook embeds"]
-    store --> status["/status handler"]
-    bot["Discord bot"] --> status
+    store <--> sqlite[("SQLite WAL<br/>(node:sqlite)")]
+    store --> policy["Alert Policy"]
+    policy --> delivery["Alert Delivery Service<br/>(retry, dedup, channels)"]
+    delivery <--> sqlite
+    delivery --> discord["Discord Webhook"]
+    delivery --> telegram["Telegram Bot API"]
+    store --> api["Public HTTP API &<br/>Status Page"]
+    sqlite --> api
+    bot["Discord Bot<br/>(/status, /pause, /resume)"] --> store
+    bot --> scheduler
+    bot <--> sqlite
 ```
 
-| Component | Location | Responsibility |
+| Module | Location | Responsibility |
 | --- | --- | --- |
-| Entry point | `src/index.ts` | Loads the configuration, wires every component together, starts the optional bot and handles shutdown. |
-| Config loader and schema | `src/config/` | Reads `config/targets.json`, validates it, applies `defaults` to each target and checks that the referenced environment variables exist for enabled targets. |
-| Scheduler | `src/monitoring/scheduler.ts` | Runs one independent loop per enabled target. A check never overlaps with the previous check of the same target. |
-| Dispatcher | `src/monitoring/dispatch.ts` | Routes each target to the monitor that matches its `type`. |
-| Monitors | `src/monitoring/http-monitor.ts`, `src/logs/`, `src/system/` | Perform the checks and return a normalized `CheckResult`. |
-| State store | `src/monitoring/state-store.ts` | Keeps each target's state in memory and reports state transitions, including downtime. |
-| Alert policy | `src/monitoring/alert-policy.ts` | Decides whether a result or transition should produce an alert (`DOWN`, `RECOVERED`, `LOG_MATCH` or `HOST_THRESHOLD`), applying the cooldown. |
-| Discord notifier | `src/discord/notifier.ts` | Builds the embed for each alert type and delivers it to the target's webhook. Delivery failures are logged and never crash the process. |
-| Discord bot and `/status` | `src/discord/bot.ts`, `src/commands/status.ts` | Registers the slash command and formats the response from the state store. The formatting logic is a pure function with no dependency on `discord.js`. |
+| Entry point | [`src/index.ts`](src/index.ts) | Wires persistence, monitors, alert delivery, hot-reload, HTTP server, optional bot, and graceful shutdown. |
+| Configuration | [`src/config/`](src/config/) | Schema validation, file/env loader, and atomic debounced hot-reloader. |
+| Scheduler & dispatcher | [`src/monitoring/scheduler.ts`](src/monitoring/scheduler.ts), [`dispatch.ts`](src/monitoring/dispatch.ts) | Independent per-target loops, concurrency locking, differential hot-reload, and pause/resume control. |
+| Monitors | [`src/monitoring/http-monitor.ts`](src/monitoring/http-monitor.ts), [`ssl-monitor.ts`](src/monitoring/ssl-monitor.ts), [`src/logs/`](src/logs/), [`src/system/`](src/system/) | Execute checks and return normalized `CheckResult` values without coupling to notification channels. |
+| State & alert policy | [`src/monitoring/state-store.ts`](src/monitoring/state-store.ts), [`alert-policy.ts`](src/monitoring/alert-policy.ts) | Per-target state machine, downtime math, check errors, log cooldown summaries, and SSL daily alert limits. |
+| Delivery & channels | [`src/monitoring/alert-delivery.ts`](src/monitoring/alert-delivery.ts), [`src/discord/notifier.ts`](src/discord/notifier.ts), [`src/notifications/`](src/notifications/) | Per-channel retry/backoff queues, deduplication, Discord embeds, and Telegram HTML notifications. |
+| Persistence | [`src/storage/`](src/storage/) | Native `node:sqlite` database, WAL configuration, transactional migrations, SQL aggregations, and automatic retention pruning. |
+| Public API & UI | [`src/http/`](src/http/) | Read-only `node:http` server, sanitized DTOs, rate limiting, security headers, and self-contained status page. |
+| Discord bot | [`src/discord/bot.ts`](src/discord/bot.ts), [`src/commands/`](src/commands/) | Registers `/status`, `/pause`, and `/resume` with pure formatting and permission enforcement. |
 
-More detail, including the architectural rules the project follows, is in [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
+Full architectural details and rationale live in [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
 
-## How it works
-
-1. **Configure.** You list the targets in `config/targets.json` and put secrets, such as webhook URLs, in `.env`.
-2. **Start.** On startup, Monitora validates the configuration. If anything is invalid or a referenced environment variable is missing, it logs the problem and exits.
-3. **Check.** The scheduler runs each enabled target at its own interval. The dispatcher picks the HTTP, log or host monitor and gets back a result.
-4. **Update state.** The state store records the result. A target moves to `DOWN` after `failureThreshold` consecutive failures and back to `UP` after `recoveryThreshold` consecutive successes.
-5. **Decide.** The alert policy turns state changes into alert events: `DOWN` and `RECOVERED` for HTTP targets, `HOST_THRESHOLD` and `RECOVERED` for host targets. A log target produces a `LOG_MATCH` event when new lines match a pattern. Repeated reminders for a target that stays `DOWN` respect `cooldownSeconds`.
-6. **Notify.** The notifier sends the event to the target's Discord webhook. If someone runs `/status`, the bot answers from the current in-memory state.
+---
 
 ## Tech stack
 
 | Technology | Role |
 | --- | --- |
-| Node.js 22 | Runtime. Checks use the built-in `fetch`, `node:fs` and timers, with no HTTP client library. |
-| TypeScript (strict) | Language for the whole codebase. |
-| [discord.js](https://discord.js.org/) | The only runtime dependency. Used for webhook delivery and the slash command bot. |
-| Docker and Docker Compose | Packaging and local execution. The `Dockerfile` has `development`, `build` and `production` stages, and the production stage runs as the non-root `node` user. |
-| Node Exporter | Source of host metrics, run as a companion container. |
-| `tsx` and `node:test` | Development runner (watch mode) and test runner. `tsx` and TypeScript are development dependencies. |
+| **Node.js 22 (`>= 22.13.0`)** | Runtime providing native `node:sqlite`, `node:http`, `node:tls`, `node:fs/promises`, and `fetch` — eliminating unnecessary third-party libraries. |
+| **TypeScript (strict)** | End-to-end static typing with zero `any`. |
+| **SQLite (WAL mode)** | Embedded local persistence via `node:sqlite` (`DatabaseSync`), transactional `PRAGMA user_version` migrations, and automated retention cleanup. |
+| **`discord.js` 14** | Sole runtime dependency, powering Discord webhooks and the optional slash-command bot. |
+| **Docker & Docker Compose** | Multi-stage Alpine builds (`development`, `build`, `production`) running as non-root `USER node`, paired with Node Exporter. |
+| **`node:test` + `tsx`** | Fast, dependency-light automated test suite (offline local servers, synthetic X.509 certificates, and mocked gateways). |
+| **GitHub Actions** | Automated CI running `npm ci`, `typecheck`, `test`, and `build` on every push and pull request. |
 
-## Project structure
+---
 
-```text
-config/
-  targets.example.json    public example configuration (versioned)
-  targets.json            your real configuration (local, git-ignored)
-docs/
-  images/                 README artwork
-  ARCHITECTURE.md         architecture and architectural rules
-  CONFIGURATION.md        local vs. public configuration, secrets
-  PROGRESS.md             development history and decisions
-  PROJECT_BLUEPRINT.md    original project specification
-src/
-  commands/               /status response formatting
-  config/                 configuration loading and validation
-  discord/                bot (slash command) and notifier (webhook)
-  logs/                   log monitor
-  monitoring/             scheduler, dispatcher, HTTP monitor, state store, alert policy
-  system/                 host monitor (Node Exporter metrics)
-  types/                  shared domain types
-  index.ts                entry point
-tests/                    automated tests (node:test via tsx)
-logs/                     git-ignored folder for local log files
-.env.example              public example of the environment variables
-docker-compose.yml        monitor service and Node Exporter
-Dockerfile                development, build and production stages
-```
+## Requirements
 
-## Getting started
+- **Docker execution (recommended):** Docker 24+ with Docker Compose v2 and Git (no host Node.js required).
+- **Local execution:** Node.js `>= 22.13.0`, npm 10+, and Git.
+- **Alert channel:** At least one Discord Webhook URL or Telegram Bot Token + Chat ID.
 
-### Prerequisites
+---
 
-- [Docker](https://docs.docker.com/get-docker/) with Docker Compose
-- Git
-- A Discord webhook URL, if you want alerts (`Channel settings → Integrations → Webhooks`)
+## Installation and execution
 
-Node.js is only needed if you want to run the scripts outside Docker (Node.js 22 or newer).
-
-### Run with Docker
+### 1. Clone and prepare local configuration
 
 ```bash
 git clone https://github.com/JoaoOliveira20/Monitora.git
@@ -163,63 +160,54 @@ cp .env.example .env
 cp config/targets.example.json config/targets.json
 ```
 
-Edit both files (see [Configuration](#configuration)). The example targets ship with `enabled: false`, so enable and adapt at least one. Then:
+Edit `.env` with your credentials and `config/targets.json` to enable your desired targets. Neither file is committed to Git.
+
+### 2. Run with Docker Compose
 
 ```bash
 docker compose build
-docker compose up
+docker compose up -d
+docker compose logs -f monitor
 ```
 
-The container keeps running and checks the targets at their configured intervals. Stop it with `Ctrl+C`, or run `docker compose down` from another terminal.
+By default, Docker Compose:
 
-`docker compose` starts the `development` stage of the `Dockerfile`: it mounts the project directory and runs `npm run dev`, which restarts the process when files in `src/` change. A `production` image can be built with `docker build --target production -t monitora .`. Docker Compose does not define a service for it, so you need to provide the environment variables and the configuration file yourself when running that image.
+- Persists SQLite data in the `monitora_data` volume (`/app/data/monitora.db`).
+- Exposes the status page only on `http://127.0.0.1:3000` (safe behind a reverse proxy).
+- Starts `prom/node-exporter:v1.8.2` for host metrics.
 
-### Run without Docker
+To build the hardened production image:
+
+```bash
+docker build --target production -t monitora:latest .
+```
+
+See [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) for a full Linux VPS + reverse proxy + HTTPS deployment guide.
+
+### 3. Run locally without Docker
 
 ```bash
 npm ci
-npm run dev
+npm run typecheck
+npm test
+npm run build
 ```
 
-Monitora does not read `.env` by itself: Docker Compose injects it. Outside Docker, export the variables in your shell before starting. The host monitor also needs a reachable Node Exporter, so use the URL of your own instance in `metricsUrl`.
+Export your environment variables (e.g. `DISCORD_WEBHOOK_MAIN`, optional `HTTP_PORT=3000`), then start:
 
-### Useful Docker commands
+```bash
+npm run dev      # watch mode
+# or
+npm start        # compiled dist/index.js
+```
 
-| Command | What it does |
-| --- | --- |
-| `docker compose up -d` | Starts the stack in the background. |
-| `docker compose logs -f monitor` | Follows the logs of the main service. |
-| `docker compose restart monitor` | Restarts the service. Required after changing `.env` or `config/targets.json`, which are read only at startup. |
-| `docker compose down` | Stops and removes the containers and the network. |
+Detailed installation instructions (including read-only host log volume mounts) are in [`docs/INSTALLATION.md`](docs/INSTALLATION.md).
+
+---
 
 ## Configuration
 
-Two local files configure an installation. Neither is versioned, and both are in `.gitignore`. The repository ships public examples (`.env.example` and `config/targets.example.json`) that you copy. See [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md) for the full local vs. public workflow.
-
-### `.env`
-
-| Variable | Required | Description |
-| --- | --- | --- |
-| `NODE_ENV` | No | `development` or `production`. The production image sets `production` itself. |
-| `MONITOR_NAME` | No | Name shown in the startup log and in `/status`. Defaults to `Monitora`. |
-| `MONITORA_CONFIG_PATH` | No | Path to the targets file. Defaults to `config/targets.json` in the working directory. |
-| `DISCORD_WEBHOOK_MAIN` | Only if a target references it | Example of a webhook variable. The name is not fixed: each target points to the variable it wants through `discordWebhookEnv`, and you can define as many as you need. The value is the full webhook URL. |
-| `DISCORD_WEBHOOK_URL` | No | Reserved. No code reads it today. |
-| `DISCORD_TOKEN` | Only for the bot | Discord bot token. Without it, or without `DISCORD_CLIENT_ID`, the bot is disabled and the rest runs normally. |
-| `DISCORD_CLIENT_ID` | Only for the bot | Application ID, needed to register the slash command. |
-| `DISCORD_GUILD_ID` | No | If set, `/status` is registered only in that server and appears within seconds. If empty, it is registered globally and can take up to about an hour to propagate. |
-
-### Discord bot setup
-
-The `/status` command is optional. Alerts work without it.
-
-1. Open the [Discord Developer Portal](https://discord.com/developers/applications) and create a **New Application**.
-2. Under **Bot**, reset the token and put it in `DISCORD_TOKEN`. Treat it like a password.
-3. Under **General Information**, copy the **Application ID** into `DISCORD_CLIENT_ID`.
-4. Under **OAuth2 → URL Generator**, select the `bot` and `applications.commands` scopes (no extra bot permissions are needed), open the generated URL and add the bot to your server.
-5. Start Monitora once. The log lists the connected servers with their IDs. Copy yours into `DISCORD_GUILD_ID`, then restart so the command registers instantly.
-
-### `config/targets.json`
+Example `config/targets.json` showing all four target types (`http`, `ssl`, `log`, `host`) and multi-channel routing:
 
 ```json
 {
@@ -233,111 +221,124 @@ The `/status` command is optional. Alerts work without it.
   },
   "targets": [
     {
-      "id": "example-website",
-      "name": "Example Website",
+      "id": "public-website",
+      "name": "Public Website",
       "type": "http",
       "enabled": true,
+      "public": true,
       "url": "https://example.com",
+      "method": "GET",
+      "discordWebhookEnv": "DISCORD_WEBHOOK_MAIN",
+      "telegramBotTokenEnv": "TELEGRAM_BOT_TOKEN",
+      "telegramChatIdEnv": "TELEGRAM_CHAT_ID"
+    },
+    {
+      "id": "public-website-ssl",
+      "name": "Public Website SSL",
+      "type": "ssl",
+      "enabled": true,
+      "public": true,
+      "url": "https://example.com",
+      "warnDaysBeforeExpiry": 14,
+      "intervalSeconds": 3600,
+      "discordWebhookEnv": "DISCORD_WEBHOOK_MAIN"
+    },
+    {
+      "id": "app-error-log",
+      "name": "Application Error Log",
+      "type": "log",
+      "enabled": true,
+      "path": "/var/log/monitored/app.log",
+      "patterns": ["ERROR", "FATAL"],
+      "discordWebhookEnv": "DISCORD_WEBHOOK_MAIN"
+    },
+    {
+      "id": "primary-host",
+      "name": "Primary Host",
+      "type": "host",
+      "enabled": true,
+      "metricsUrl": "http://node-exporter:9100/metrics",
+      "diskMountpoint": "/",
+      "cpuThresholdPercent": 85,
+      "memoryThresholdPercent": 90,
+      "diskThresholdPercent": 85,
       "discordWebhookEnv": "DISCORD_WEBHOOK_MAIN"
     }
   ]
 }
 ```
 
-`defaults` apply to every target that does not override a value. `config/targets.example.json` shows all three target types.
+Secrets never live inside `config/targets.json` — targets only reference environment variable names. Edits to `config/targets.json` are hot-reloaded automatically without restarting the service. See [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md) for the complete schema and environment variable reference.
 
-Fields common to every target:
+---
 
-| Field | Required | Description |
-| --- | --- | --- |
-| `id` | Yes | Unique identifier, used to track state. |
-| `name` | Yes | Human-readable name used in notifications and `/status`. |
-| `type` | Yes | `http`, `log` or `host`. |
-| `enabled` | Yes | Set to `false` to disable a target without removing it. |
-| `intervalSeconds` | No | Seconds between checks. |
-| `timeoutMs` | No | Check timeout in milliseconds. |
-| `failureThreshold` | No | Consecutive failures before a target becomes `DOWN` and alerts. Applies to `http` and `host` only. A `log` target notifies on the first match. |
-| `recoveryThreshold` | No | Consecutive successes before a `DOWN` target becomes `UP`. Applies to `http` and `host` only. |
-| `cooldownSeconds` | No | Minimum time between repeated alerts while a problem persists. For `log` targets, the minimum time between match notifications. |
-| `discordWebhookEnv` | Yes | Name of the environment variable that holds the webhook URL for this target. |
-| `discordChannelId` | No | Reserved. Not used by any code today. |
+## Alert channels
 
-Fields for `"type": "http"`:
+Each target can notify **Discord**, **Telegram**, or **both** simultaneously (with independent retry queues):
 
-| Field | Required | Description |
-| --- | --- | --- |
-| `url` | One of `url` or `urlEnv` | Full URL to check. |
-| `urlEnv` | One of `url` or `urlEnv` | Name of an environment variable that holds the URL. Prefer this for internal or sensitive endpoints. |
-| `method` | No | HTTP method. Defaults to `GET`. |
+- **Discord Webhooks**: Create a webhook in *Channel Settings → Integrations → Webhooks*, store the full URL in `.env` (e.g. `DISCORD_WEBHOOK_MAIN=...`), and reference it via `"discordWebhookEnv": "DISCORD_WEBHOOK_MAIN"`.
+- **Discord Bot (optional)**: Configure `DISCORD_TOKEN`, `DISCORD_CLIENT_ID`, and optionally `DISCORD_GUILD_ID` to enable `/status`, `/pause`, and `/resume`. Only users with the **Manage Server (`ManageGuild`)** permission can pause or resume monitoring.
+- **Telegram (optional)**: Create a bot via `@BotFather`, store `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` in `.env`, and reference them via `"telegramBotTokenEnv"` and `"telegramChatIdEnv"`. Telegram is completely optional — Monitora runs normally with Discord only or Telegram only.
 
-Fields for `"type": "log"`:
+---
 
-| Field | Required | Description |
-| --- | --- | --- |
-| `path` | Yes | Path of the log file **inside the container**. |
-| `patterns` | Yes | List of plain substrings (not regular expressions). A new line containing any of them counts as a match. |
+## SQLite persistence and retention
 
-The log monitor starts reading at the end of the file on the first check, like `tail -f`, so existing content is ignored. Because the file usually lives on the host, mount it read-only in `docker-compose.yml` and point `path` to the container path:
+Monitora stores operational state in a local SQLite database (`MONITORA_DB_PATH`, defaulting to `data/monitora.db` locally and `/app/data/monitora.db` in Docker):
 
-```yaml
-services:
-  monitor:
-    volumes:
-      - .:/app
-      - node_modules:/app/node_modules
-      - /path/on/host/app.log:/var/log/monitored/app.log:ro
-```
+- **What is persisted**: Target states (including pending log summaries and check errors), timestamped check history, incident timeline, log read offsets (64-bit string inode + 64-byte tail fingerprint), CPU counter baselines, pending alert retry queues per channel, delivered alert deduplication keys, SSL daily alert markers, and paused targets.
+- **Reliability settings**: `WAL` journal mode, `synchronous=NORMAL`, `busy_timeout=5000`, `PRAGMA quick_check` startup verification, transactional `PRAGMA user_version` migrations, and `wal_checkpoint(TRUNCATE)` on graceful shutdown.
+- **Automatic retention**: Check history and deduplication keys are pruned after `MONITORA_HISTORY_RETENTION_DAYS` days (default **`35` days**, supporting 24h / 7d / 30d status page stats with a 5-day safety buffer). Resolved incidents are kept for at least **90 days**. Pruning runs automatically on startup and every 6 hours.
 
-Fields for `"type": "host"`:
+See [`docs/OPERATIONS.md`](docs/OPERATIONS.md) for online backup instructions (`VACUUM INTO`) and troubleshooting.
 
-| Field | Required | Description |
-| --- | --- | --- |
-| `metricsUrl` | Yes | URL of a Node Exporter `/metrics` endpoint. The bundled service is reachable at `http://node-exporter:9100/metrics` from the `monitor` container. |
-| `diskMountpoint` | No | Filesystem mountpoint used for the disk threshold. Defaults to `/`. |
-| `cpuThresholdPercent`, `memoryThresholdPercent`, `diskThresholdPercent` | At least one when enabled | Usage percentage (0-100) above which the target is considered `DOWN`. |
+---
 
-CPU usage is computed from two consecutive readings of Node Exporter's cumulative counters, so it is only available from the second check of a new target onward.
+## Known limitations
 
-> **Docker Desktop (Windows and macOS):** the "host" seen by Node Exporter is Docker Desktop's internal VM, not your physical machine, and the `/` mountpoint may not exist there. On a Linux host, `/` works as expected.
+- **Single-node architecture**: Monitora uses embedded local SQLite and is designed for single-instance deployments rather than multi-node active-active clusters.
+- **Environment variable reload requires restart**: While `config/targets.json` supports live hot-reload, changing secrets or server ports in `.env` requires restarting the process or container.
+- **Log line redaction**: When a `log` target matches a pattern, the matching line (truncated) is included in alert notifications. Choose patterns carefully and keep credentials out of monitored application logs.
+- **Docker Desktop host metrics**: On Windows and macOS, `node-exporter` reports metrics from Docker Desktop's Linux VM rather than the physical host OS.
+- **No built-in TLS termination**: In production, place Monitora behind a reverse proxy such as Caddy or Nginx for HTTPS termination (documented in [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md)).
 
-## Development and validation
+---
 
-| Command | What it does |
-| --- | --- |
-| `npm run dev` | Runs with automatic restart on file changes (used by `docker compose up`). |
-| `npm run build` | Compiles TypeScript to `dist/`. |
-| `npm start` | Runs the compiled `dist/index.js` (used by the production image). |
-| `npm run typecheck` | Type checks without emitting files. |
-| `npm test` | Runs the test suite with `node:test`. |
+## Technical summary
 
-The suite has 141 tests in 15 files covering configuration validation, the state machine, the alert policy, the scheduler, each monitor, the Discord notifier and the `/status` response. Network tests use short-lived local servers and the Discord tests use mocks, so nothing depends on real credentials. No coverage report or CI pipeline is set up yet.
+This section highlights the engineering work performed to evolve Monitora from an in-memory MVP into a resilient, production-minded monitoring service.
 
-## Security
+### Problems identified and fixed
 
-- Never commit `.env`, tokens, webhook URLs or sensitive internal URLs. `.env` and `config/targets.json` are git-ignored.
-- A Discord webhook URL is a credential, because it contains a token. Treat it like a password.
-- Error messages in logs and alerts describe the failure (for example "connection refused") and never include the full target URL or the webhook URL.
-- For `log` targets, the matching line (truncated to 500 characters) is sent to Discord. Monitora does not detect or redact secrets inside log lines, so choose patterns that avoid sensitive output or keep secrets out of the monitored logs.
+1. **Inaccurate outage duration (`firstFailureAt` overwritten)**: `StateStore` previously cleared `firstFailureAt` when a failure occurred while `UP`, causing reported downtime upon recovery to undercount real outage duration. Fixed to preserve the first consecutive failure timestamp until confirmed `UP` recovery.
+2. **Fragile inode-only log rotation detection**: Relying solely on inode numbers misses `copytruncate` rotations and Linux inode reuse. Upgraded `LogMonitor` to open descriptors atomically (`open` + `handle.stat({ bigint: true })`), store 64-bit string inodes (avoiding `ERR_OUT_OF_RANGE` on 64-bit NTFS/XFS filesystems), and compare a 64-byte hex tail fingerprint before reading.
+3. **False alerts on monitor execution failures**: Missing log files, permission errors, and unreachable Node Exporter endpoints previously triggered misleading service failure alerts. Separated check execution failures into `CHECK_ERROR` / `CHECK_RECOVERED` events.
+4. **Silent event loss during log cooldown**: Log matches occurring during cooldown were previously dropped. Implemented per-pattern accumulation with atomic snapshot draining (`takePendingLogSummary`) flushed as a cooldown summary (`LOG_MATCH`) after cooldown expires.
+5. **Lost alerts on Discord outages**: Failed webhook calls previously marked alerts as sent and dropped them. Built `AlertDeliveryService` with exponential backoff, `429 Retry-After` support, fail-fast on permanent `4xx` errors, deduplication, opposite-event cancellation, post-confirmation `recordAlertSent`, and SQLite persistence across restarts.
+6. **Dependency vulnerabilities**: Audited and resolved 2 high-severity transitive vulnerabilities (`undici`, `ws`) via `npm audit fix` (0 known vulnerabilities).
 
-## Current status and limitations
+### Key architectural decisions
 
-Monitora implements what was planned for its first version: configurable HTTP, log and host monitoring, the state machine, Discord alerts with cooldown, and the `/status` command. It is a working project, not a hardened product.
+- **Zero new runtime dependencies**: Used Node 22 built-ins (`node:sqlite`, `node:http`, `node:tls`, native `fetch`) rather than adding Express, `better-sqlite3`, or Telegram SDKs — keeping Docker images small, startup fast, and supply-chain risk minimal.
+- **SQL-side time-bucket aggregation**: 7-day and 30-day latency charts aggregate directly in SQLite to a bounded 120 points instead of loading tens of thousands of rows into Node.js memory.
+- **Fail-closed public API surface**: Public exposure defaults to `false` for `log`, `host`, and `urlEnv` targets, strips all internal URLs/errors/stack traces, enforces strict CSP without external assets, and protects against abuse with bounded per-IP rate limiting and micro-caching.
+- **Independent multi-channel delivery lanes**: Discord and Telegram queues are isolated per channel in SQLite so an outage in one provider never delays or suppresses alerts on the other.
 
-- **State is in memory.** Restarting the container clears monitoring history, log read offsets, the CPU baseline and what `/status` reports. There is no database.
-- **Configuration is read once.** Changes to `.env` or `config/targets.json` need a restart.
-- **Discord is the only notification channel.** The bot only has the `/status` command; there is no way to pause or resume a target from Discord.
-- **The host monitor needs a reachable Node Exporter.** Without it, each check fails with a clear error.
-- **No interface.** There is no web dashboard or API; status is available through logs, alerts and `/status`.
+### Key engineering challenges solved
 
-No roadmap is committed beyond the current scope.
+- **Windows/NTFS 64-bit inodes with `node:sqlite`**: Standard JS `Number` overflows 64-bit filesystem inodes (`> 2^53 - 1`), causing `node:sqlite` `ERR_OUT_OF_RANGE`. Resolved by reading `BigInt` stats and storing inodes as `TEXT` in SQLite.
+- **TLS SNI compliance and full-chain validation**: IPv4/IPv6 literal targets cannot be passed as RFC 6066 SNI hostnames (`ERR_TLS_CERT_ALTNAME_INVALID`), and Node 22 wraps connection errors in `AggregateError`. Built custom certificate chain walking, IPv6 bracket normalization, and recursive error code extraction, verified with pure-Node synthetic X.509 RSA-2048 certificates in offline tests.
+- **Race-free hot-reload and pause/resume**: Prevented overlapping checks for the same target during rapid pause/resume or config edits via `inFlightByTarget` synchronization and immediate differential loop wakeup.
+
+---
 
 ## Documentation
 
-- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md): architecture and architectural rules
-- [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md): local vs. public configuration and secrets
-- [`docs/PROGRESS.md`](docs/PROGRESS.md): development history and decisions
-- [`docs/PROJECT_BLUEPRINT.md`](docs/PROJECT_BLUEPRINT.md): original specification
-
-Most of the supporting documents are written in Portuguese.
-
-This repository does not currently include a license file.
+- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — System architecture, module boundaries, and design decisions
+- [`docs/INSTALLATION.md`](docs/INSTALLATION.md) — Local and Docker Compose setup
+- [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md) — Environment variables, target schema, secrets workflow, and hot-reload
+- [`docs/API.md`](docs/API.md) — Public HTTP API endpoints, contracts, rate limits, and security guarantees
+- [`docs/OPERATIONS.md`](docs/OPERATIONS.md) — Graceful shutdown, backups, retention tuning, and troubleshooting
+- [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) — Reproducible Linux VPS + Docker + HTTPS reverse-proxy deployment guide
+- [`docs/PROGRESS.md`](docs/PROGRESS.md) — Historical development log
+- [`docs/PROJECT_BLUEPRINT.md`](docs/PROJECT_BLUEPRINT.md) — Original project specification

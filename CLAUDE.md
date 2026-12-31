@@ -66,22 +66,29 @@ Do not turn a simple requirement into a large refactor.
 The core flow is:
 
 ```text
-Configuration
+Configuration (+ Hot-Reloader)
     ↓
-Scheduler
+Scheduler (per-target isolated loops + pause/resume)
     ↓
-Monitor
+Monitor (HTTP / SSL / Log / Host)
     ↓
 CheckResult
     ↓
-State Store
+State Store ↔ SQLite Persistence
     ↓
-Alert Policy
+Alert Policy (thresholds, cooldown, log summaries, check errors, SSL daily limits)
     ↓
 AlertEvent
     ↓
-Discord Notifier
+Alert Delivery Service (backoff, dedup, cancel, per-channel lanes)
+    ↓
+Discord Webhook / Telegram Bot API
 ```
+
+Read-only presentation and interaction layers:
+
+- **Public HTTP API & Status Page (`src/http/`)**: reads `StateStore` and SQLite via sanitized public DTOs (`GET`/`HEAD` only).
+- **Discord Bot (`src/discord/bot.ts`, `src/commands/`)**: `/status` reads `StateStore` without rerunning checks; `/pause` and `/resume` update scheduler and SQLite pause state for authorized `ManageGuild` users only.
 
 ### Monitors
 
@@ -103,17 +110,19 @@ Alert Policy decides whether an event should produce a notification.
 
 It owns threshold, cooldown, recovery, and related alert decisions.
 
-### Discord Notifier
+### Notification Adapters (Discord & Telegram)
 
-The Discord Notifier delivers already-decided alert events.
+Notification adapters deliver already-decided alert events through `AlertDeliveryService`.
 
-It must not contain monitoring logic or decide whether an alert should exist.
+They must not contain monitoring logic or decide whether an alert should exist.
 
 ### Discord Bot
 
 The Discord Bot is an interaction layer.
 
 `/status` reads the State Store and does not rerun all healthchecks.
+
+`/pause` and `/resume` require `ManageGuild` permission and only control scheduling and alert suspension.
 
 ### Configuration
 
@@ -297,8 +306,10 @@ Configuration
 Scheduler
 Monitoring
 State
+Persistence (SQLite)
 Alert Policy
-Notification
+Alert Delivery & Notification Adapters
+Public HTTP API & Status Page
 Discord Commands
 ```
 
