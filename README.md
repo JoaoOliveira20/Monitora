@@ -193,15 +193,15 @@ npm test
 npm run build
 ```
 
-Export your environment variables (e.g. `DISCORD_WEBHOOK_MAIN`, optional `HTTP_PORT=3000`), then start:
+Set your variables in `.env` (for example, `DISCORD_WEBHOOK_MAIN` and `HTTP_PORT=3000`), then start using Node's built-in `--env-file=.env` flag (works on Windows PowerShell, macOS, and Linux):
 
 ```bash
-npm run dev      # watch mode
+npx tsx --env-file=.env watch src/index.ts   # development watch mode
 # or
-npm start        # compiled dist/index.js
+node --env-file=.env dist/index.js           # compiled production build
 ```
 
-Detailed installation instructions (including read-only host log volume mounts) are in [`docs/INSTALLATION.md`](docs/INSTALLATION.md).
+Detailed installation instructions (including Windows PowerShell commands and read-only host log volume mounts) are in [`docs/INSTALLATION.md`](docs/INSTALLATION.md).
 
 ---
 
@@ -276,9 +276,11 @@ Secrets never live inside `config/targets.json` — targets only reference envir
 
 Each target can notify **Discord**, **Telegram**, or **both** simultaneously (with independent retry queues):
 
-- **Discord Webhooks**: Create a webhook in *Channel Settings → Integrations → Webhooks*, store the full URL in `.env` (e.g. `DISCORD_WEBHOOK_MAIN=...`), and reference it via `"discordWebhookEnv": "DISCORD_WEBHOOK_MAIN"`.
-- **Discord Bot (optional)**: Configure `DISCORD_TOKEN`, `DISCORD_CLIENT_ID`, and optionally `DISCORD_GUILD_ID` to enable `/status`, `/pause`, and `/resume`. Only users with the **Manage Server (`ManageGuild`)** permission can pause or resume monitoring.
-- **Telegram (optional)**: Create a bot via `@BotFather`, store `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` in `.env`, and reference them via `"telegramBotTokenEnv"` and `"telegramChatIdEnv"`. Telegram is completely optional — Monitora runs normally with Discord only or Telegram only.
+- **Discord Webhooks (alerts)**: Sends notifications to a channel. Create a webhook in *Channel Settings → Integrations → Webhooks*, paste the URL into `DISCORD_WEBHOOK_MAIN` in `.env`, and reference it via `"discordWebhookEnv": "DISCORD_WEBHOOK_MAIN"`.
+- **Discord Bot (optional — `/status`, `/pause`, `/resume`)**: Separate from webhooks. Set `DISCORD_TOKEN` and `DISCORD_CLIENT_ID` in `.env`, start Monitora once to read the server ID printed automatically in the startup logs, and copy it into `DISCORD_GUILD_ID` so commands register instantly. Only members with **Manage Server (`ManageGuild`)** can pause or resume monitoring.
+- **Telegram (optional)**: Create a bot via `@BotFather`, retrieve your `chat_id` via `getUpdates`, store `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` in `.env`, and reference them in `config/targets.json`. Telegram is completely optional — Monitora runs normally with Discord only or Telegram only.
+
+For a beginner-friendly, click-by-click setup walkthrough (including how to get every token, webhook URL, Guild ID, and Telegram Chat ID), see [`docs/CONFIGURATION.md#alert-channel-setup-step-by-step`](docs/CONFIGURATION.md#alert-channel-setup-step-by-step).
 
 ---
 

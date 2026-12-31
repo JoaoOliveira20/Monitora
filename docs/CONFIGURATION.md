@@ -133,6 +133,133 @@ Monitora reads incrementally from the end of the file on first sight, tracks bot
 
 ---
 
+## Alert Channel Setup (Step-by-Step)
+
+You do **not** need to configure every integration. At minimum, configure **one** alert channel (a **Discord Webhook** is the fastest way to start — it takes less than 1 minute).
+
+### Discord Webhook vs. Discord Bot (What is the difference?)
+
+| Integration | Purpose | Required? | `.env` Variables |
+| --- | --- | --- | --- |
+| **Discord Webhook** | Sends alert messages (`DOWN`, `RECOVERED`, `LOG_MATCH`, `SSL_ALERT`, `HOST_THRESHOLD`) into a channel | Yes, if using Discord alerts | `DISCORD_WEBHOOK_MAIN` (or any custom `DISCORD_WEBHOOK_*` name) |
+| **Discord Bot** | Connects to your server to answer `/status`, `/pause`, and `/resume` slash commands | **Optional** | `DISCORD_TOKEN`, `DISCORD_CLIENT_ID`, `DISCORD_GUILD_ID` |
+| **Telegram Bot** | Sends alerts to a Telegram chat, group, or channel | **Optional** | `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` |
+
+> **Common confusion:** Configuring only `DISCORD_WEBHOOK_MAIN` sends alerts to Discord, but does **not** make `/status` work. Slash commands require the optional **Discord Bot** below.
+
+---
+
+### 1. Discord Webhook (Alerts in a Channel)
+
+1. Open Discord and go to the server where you want to receive alerts.
+2. Hover over the target text channel (for example, `#alerts`) and click the **gear icon (Edit Channel)**.
+3. In the left sidebar, click **Integrations** → **Webhooks**.
+4. Click **New Webhook** (or click an existing webhook if you already created one).
+5. Optionally rename it (for example, `Monitora`) and click **Copy Webhook URL**.
+6. Open your local `.env` file and paste the full URL after `DISCORD_WEBHOOK_MAIN=`:
+   ```dotenv
+   DISCORD_WEBHOOK_MAIN=https://discord.com/api/webhooks/REPLACE_ME
+   ```
+7. In `config/targets.json`, make sure your enabled targets reference that same variable name:
+   ```json
+   "discordWebhookEnv": "DISCORD_WEBHOOK_MAIN"
+   ```
+8. Save both files and start (or restart) Monitora.
+
+> **Security:** Never share your webhook URL or commit `.env` to Git. Anyone with the URL can post messages to that channel.
+
+---
+
+### 2. Discord Bot (Optional — `/status`, `/pause`, `/resume`)
+
+Skip this section if you only want alert notifications. Follow these steps if you also want to check live status or pause/resume monitoring directly from Discord:
+
+1. **Create the application:**
+   - Go to the [Discord Developer Portal](https://discord.com/developers/applications) and sign in.
+   - Click **New Application**, give it a name (for example, `Monitora`), and click **Create**.
+2. **Copy the Application ID (`DISCORD_CLIENT_ID`):**
+   - In the left menu, open **General Information**.
+   - Click **Copy** under **Application ID** and paste it into `.env`:
+     ```dotenv
+     DISCORD_CLIENT_ID=your-application-id
+     ```
+3. **Generate the Bot Token (`DISCORD_TOKEN`):**
+   - In the left menu, open **Bot**.
+   - Click **Reset Token** (and confirm if asked), then click **Copy**.
+   - Paste it into `.env`:
+     ```dotenv
+     DISCORD_TOKEN=your-bot-token
+     ```
+   - *(You do **not** need to enable any Privileged Gateway Intents — Monitora uses only the minimal `Guilds` intent.)*
+4. **Invite the bot to your Discord server:**
+   - In the left menu, open **OAuth2** → **URL Generator**.
+   - Under **Scopes**, check both **`bot`** and **`applications.commands`**.
+   - Copy the **Generated URL** at the bottom, open it in your browser, select your Discord server, and click **Authorize**.
+5. **Get your Server ID automatically (`DISCORD_GUILD_ID`):**
+   - Start Monitora once with `DISCORD_TOKEN` and `DISCORD_CLIENT_ID` filled in.
+   - Look at Monitora's startup logs — it automatically prints every server the bot is connected to:
+     ```text
+     Discord bot ready as Monitora#1234
+     Connected to 1 guild(s): My Server (123456789012345678)
+     ```
+   - Copy the number in parentheses into `.env`:
+     ```dotenv
+     DISCORD_GUILD_ID=123456789012345678
+     ```
+   - Restart Monitora. Setting `DISCORD_GUILD_ID` registers `/status`, `/pause`, and `/resume` **instantly** in that server (without it, Discord uses global registration, which can take up to ~1 hour to appear).
+6. **Command permissions:**
+   - `/status` can be used by members inside the authorized server.
+   - `/pause` and `/resume` require the Discord **Manage Server (`ManageGuild`)** or **Administrator** permission (and never work in DMs).
+
+---
+
+### 3. Telegram Alerts (Optional Second Channel)
+
+You can use Telegram instead of Discord or alongside Discord (each channel has its own independent retry queue):
+
+1. **Create a Telegram bot (`TELEGRAM_BOT_TOKEN`):**
+   - Open Telegram, search for **`@BotFather`**, and start a chat.
+   - Send `/newbot`, choose a display name and a username ending in `bot` (for example, `my_monitora_bot`).
+   - Copy the **HTTP API token** `@BotFather` sends you and paste it into `.env`:
+     ```dotenv
+     TELEGRAM_BOT_TOKEN=123456789:REPLACE_WITH_YOUR_BOT_TOKEN
+     ```
+2. **Find your Chat ID (`TELEGRAM_CHAT_ID`):**
+   - Send any message (for example, `hello`) to your new bot in Telegram — or add the bot to a group/channel and post a message there.
+   - Open this address in your browser (replacing `<YOUR_TOKEN>` with your real token):
+     ```text
+     https://api.telegram.org/bot<YOUR_TOKEN>/getUpdates
+     ```
+   - Look for `"chat":{"id":...}` in the JSON response:
+     - Private chat: a positive number (for example, `987654321`).
+     - Group or channel: a negative number (for example, `-1001234567890`).
+   - Paste that ID into `.env`:
+     ```dotenv
+     TELEGRAM_CHAT_ID=987654321
+     ```
+3. **Enable Telegram on a target:**
+   - In `config/targets.json`, add both variable names to any target that should notify Telegram:
+     ```json
+     "telegramBotTokenEnv": "TELEGRAM_BOT_TOKEN",
+     "telegramChatIdEnv": "TELEGRAM_CHAT_ID"
+     ```
+4. Restart Monitora so the new `.env` values are loaded.
+
+---
+
+### Quick Configuration Troubleshooting
+
+- **Monitora exits at startup saying `environment variable "DISCORD_WEBHOOK_MAIN" ... is not set`:**
+  - Make sure `.env` exists and has a value after `DISCORD_WEBHOOK_MAIN=`.
+  - If running outside Docker, remember that Node.js does not load `.env` unless you pass `--env-file=.env` (see [`INSTALLATION.md`](INSTALLATION.md#4-run-locally-without-docker)).
+- **The `/status` command does not respond in Discord:**
+  - Check that `DISCORD_TOKEN` and `DISCORD_CLIENT_ID` are set in `.env` (a webhook alone does not run the bot).
+  - If you just started the bot without `DISCORD_GUILD_ID`, copy the server ID printed in the startup logs into `DISCORD_GUILD_ID` and restart Monitora.
+- **I edited `.env`, why didn't it apply automatically?**
+  - Only `config/targets.json` is hot-reloaded live. Changes to `.env` always require restarting Monitora.
+
+---
+
 ## Hot-Reload Behavior
 
 Edits to `config/targets.json` are detected automatically (or via `SIGHUP`), validated completely before application, and applied differentially without restarting the process. Invalid edits are rejected safely while the previous configuration remains active.

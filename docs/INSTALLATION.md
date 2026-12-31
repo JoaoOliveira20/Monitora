@@ -32,12 +32,25 @@ cd Monitora
 
 Monitora separates public templates from local, installation-specific files. Both local files are git-ignored:
 
+**macOS / Linux (bash/zsh):**
+
 ```bash
 cp .env.example .env
 cp config/targets.example.json config/targets.json
 ```
 
-Edit `.env` to add your alert credentials (Discord webhook URL and/or Telegram bot token and chat ID) and edit `config/targets.json` to enable and configure your targets. See [`CONFIGURATION.md`](CONFIGURATION.md) for the complete reference.
+**Windows (PowerShell):**
+
+```powershell
+Copy-Item .env.example .env
+Copy-Item config\targets.example.json config\targets.json
+```
+
+Next, do three quick edits:
+
+1. Open `.env`, set `HTTP_PORT=3000` (if you want the local status page), and paste your `DISCORD_WEBHOOK_MAIN` URL (or Telegram credentials).
+2. Open `config/targets.json` and change `"enabled": false` to `"enabled": true` on at least one target (for example, `example-website`).
+3. Need help finding your Discord Webhook URL, Bot Token, or Telegram Chat ID? Follow the click-by-click walkthrough in [`CONFIGURATION.md#alert-channel-setup-step-by-step`](CONFIGURATION.md#alert-channel-setup-step-by-step).
 
 > Never commit `.env` or `config/targets.json` to version control.
 
@@ -86,22 +99,25 @@ Install dependencies cleanly from the lockfile:
 npm ci
 ```
 
-Export the required environment variables in your shell (Monitora does not automatically parse `.env` outside Docker Compose), then start in development or production mode:
+Outside Docker Compose, Monitora does not parse `.env` automatically — use Node.js's built-in `--env-file=.env` flag (works identically on **Windows PowerShell**, **macOS**, and **Linux** without extra packages):
 
 ```bash
-# Development mode with watch reload
-npm run dev
+# Development mode (auto-reloads on code edits and loads .env)
+npx tsx --env-file=.env watch src/index.ts
 
-# Production build and execution
+# Production build and execution (loads .env)
 npm run build
-npm start
+node --env-file=.env dist/index.js
 ```
+
+> If you prefer setting environment variables manually in your terminal instead of using `--env-file=.env`, `npm run dev` and `npm start` also work directly.
 
 When running outside Docker:
 
 - The default SQLite database path is `data/monitora.db` (created automatically with parent directories).
-- The HTTP status server is disabled unless `HTTP_PORT` is explicitly set (e.g., `HTTP_PORT=3000`). It binds to `127.0.0.1` by default.
-- Host targets require a reachable Node Exporter endpoint (such as `http://127.0.0.1:9100/metrics`).
+- The HTTP status server is disabled unless `HTTP_PORT` is set in `.env` or the shell (for example, `HTTP_PORT=3000`). It binds to `127.0.0.1` by default.
+- Host targets require a reachable Prometheus Node Exporter endpoint (such as `http://127.0.0.1:9100/metrics`).
+- On Windows, remember to run the commands from the repository root folder so relative paths like `config/targets.json` and `data/monitora.db` resolve properly.
 
 ---
 
