@@ -1,15 +1,11 @@
 import { Colors, EmbedBuilder, WebhookClient } from "discord.js";
 
 import type { Target } from "../config/schema.js";
+import type { NotifierResult } from "../notifications/types.js";
 import type { AlertEvent } from "../types/index.js";
 import { formatDuration } from "../utils/format.js";
 
-export interface NotifierResult {
-  success: boolean;
-  error?: string;
-  permanent?: boolean;
-  retryAfterMs?: number;
-}
+export type { NotifierResult } from "../notifications/types.js";
 
 const MAX_EMBED_FIELD_LENGTH = 1024;
 const MAX_RETRY_AFTER_MS = 60_000;
@@ -20,6 +16,14 @@ function truncateField(value: string): string {
     return value;
   }
   return `${value.slice(0, MAX_EMBED_FIELD_LENGTH - 1)}…`;
+}
+
+function formatCodeBlockField(value: string): string {
+  const neutralized = value.replace(/```/g, "``\u200b`");
+  const maxInnerLength = MAX_EMBED_FIELD_LENGTH - 12;
+  const trimmed =
+    neutralized.length <= maxInnerLength ? neutralized : `${neutralized.slice(0, maxInnerLength - 1)}…`;
+  return `\`\`\`text\n${trimmed}\n\`\`\``;
 }
 
 function resolveWebhookUrl(target: Target): string {
@@ -98,7 +102,7 @@ function buildLogMatchEmbed(event: Extract<AlertEvent, { type: "LOG_MATCH" }>): 
 
   if (event.metadata.matchedLine) {
     const label = event.metadata.isCooldownSummary ? "Sample line" : "Line";
-    embed.addFields({ name: label, value: truncateField(event.metadata.matchedLine) });
+    embed.addFields({ name: label, value: formatCodeBlockField(event.metadata.matchedLine) });
   }
 
   return embed;

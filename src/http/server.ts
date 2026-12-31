@@ -1,4 +1,5 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { isIP } from "node:net";
 
 import type { Target } from "../config/schema.js";
 import type { StateStore } from "../monitoring/state-store.js";
@@ -29,7 +30,8 @@ export interface RunningHttpServer {
   readonly port: number;
   readonly host: string;
   readonly server: Server;
-  close(): Promise<void>;
+  invalidateCache(): void;
+  close(timeoutMs?: number): Promise<void>;
 }
 
 const DEFAULT_RATE_LIMIT_PER_MINUTE = 120;
@@ -132,6 +134,9 @@ class BoundedTtlCache {
     this.entries.set(key, { payload, expiresAtMs: nowMs + this.ttlMs });
     return payload;
   }
+  clear(): void {
+    this.entries.clear();
+  }
 }
 
 function resolveClientIp(req: IncomingMessage, trustProxy: boolean): string {
@@ -143,7 +148,7 @@ function resolveClientIp(req: IncomingMessage, trustProxy: boolean): string {
         .map((part) => part.trim())
         .filter((part) => part.length > 0 && part.length <= 64);
       const proxyAppendedIp = candidates[candidates.length - 1];
-      if (proxyAppendedIp) {
+      if (proxyAppendedIp && isIP(proxyAppendedIp) !== 0) {
         return proxyAppendedIp;
       }
     }
@@ -205,6 +210,7 @@ export function startHttpStatusServer(options: HttpStatusServerOptions): Promise
   const trustProxy = options.trustProxy === true;
   const cacheTtlMs = options.statusCacheTtlMs ?? DEFAULT_STATUS_CACHE_TTL_MS;
   const rateLimiter = new ClientRateLimiter(options.rateLimitPerMinute ?? DEFAULT_RATE_LIMIT_PER_MINUTE);
+  const statusCache = new BoundedTtlCache(cacheTtlMs, 2);
   const apiCache = new BoundedTtlCache(cacheTtlMs);
   const onError = options.onError ?? ((message: string) => console.error(message));
 
@@ -248,6 +254,11 @@ export function startHttpStatusServer(options: HttpStatusServerOptions): Promise
       const pathname = requestUrl.pathname;
 
       if (pathname === "/health") {
+        const dbHealthy = options.repository.ping();
+        if (!dbHealthy) {
+          writeJson(res, 503, { status: "degraded", timestamp: now.toISOString() }, isHead);
+          return;
+        }
         writeJson(res, 200, { status: "ok", timestamp: now.toISOString() }, isHead);
         return;
       }
@@ -274,7 +285,7 @@ export function startHttpStatusServer(options: HttpStatusServerOptions): Promise
       }
 
       if (pathname === "/api/status") {
-        const payload = apiCache.getOrCompute("status", now.getTime(), () =>
+        const payload = statusCache.getOrCompute("status", now.getTime(), () =>
           buildPublicStatusPayload(
             options.monitorName,
             options.getTargets(),
@@ -293,12 +304,12 @@ export function startHttpStatusServer(options: HttpStatusServerOptions): Promise
           writeJson(res, 400, { error: "Invalid limit parameter (expected integer between 1 and 100)" }, isHead);
           return;
         }
-        const payload = apiCache.getOrCompute(`incidents:${limit}`, now.getTime(), () => {
+        const allIncidents = statusCache.getOrCompute("incidents:all", now.getTime(), () => {
           const publicTargets = options.getTargets().filter(isTargetPublic);
           const byId = new Map(publicTargets.map((target) => [target.id, target]));
-          return { incidents: buildPublicIncidents(byId, options.repository, limit) };
+          return buildPublicIncidents(byId, options.repository, 100);
         });
-        writeJson(res, 200, payload, isHead);
+        writeJson(res, 200, { incidents: allIncidents.slice(0, limit) }, isHead);
         return;
       }
 
@@ -344,6 +355,8 @@ export function startHttpStatusServer(options: HttpStatusServerOptions): Promise
   server.headersTimeout = 10_000;
   server.requestTimeout = 15_000;
   server.keepAliveTimeout = 5_000;
+  server.maxConnections = 500;
+  server.maxHeadersCount = 100;
 
   return new Promise((resolvePromise, rejectPromise) => {
     server.once("error", rejectPromise);
@@ -355,9 +368,20 @@ export function startHttpStatusServer(options: HttpStatusServerOptions): Promise
         port: boundPort,
         host: options.host,
         server,
-        close(): Promise<void> {
+        invalidateCache(): void {
+          statusCache.clear();
+          apiCache.clear();
+        },
+        close(timeoutMs: number = 2000): Promise<void> {
           return new Promise((resolveClose) => {
-            server.close(() => resolveClose());
+            const forceTimer = setTimeout(() => {
+              server.closeAllConnections?.();
+            }, timeoutMs);
+            forceTimer.unref();
+            server.close(() => {
+              clearTimeout(forceTimer);
+              resolveClose();
+            });
             server.closeIdleConnections?.();
           });
         },

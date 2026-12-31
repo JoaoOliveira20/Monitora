@@ -8,7 +8,7 @@ const METRIC_LINE_PATTERN = /^([a-zA-Z_:][a-zA-Z0-9_:]*)(\{[^}]*\})?\s+(\S+)/;
 const LABEL_PATTERN = /([a-zA-Z_][a-zA-Z0-9_]*)="((?:[^"\\]|\\.)*)"/g;
 
 function parseLabels(labelsBlock: string): Record<string, string> {
-  const labels: Record<string, string> = {};
+  const labels = Object.create(null) as Record<string, string>;
   const inner = labelsBlock.slice(1, -1);
 
   for (const match of inner.matchAll(LABEL_PATTERN)) {
@@ -38,7 +38,7 @@ export function parsePrometheusText(text: string): PrometheusSample[] {
       continue;
     }
 
-    samples.push({ name, labels: labelsBlock ? parseLabels(labelsBlock) : {}, value });
+    samples.push({ name, labels: labelsBlock ? parseLabels(labelsBlock) : (Object.create(null) as Record<string, string>), value });
   }
 
   return samples;

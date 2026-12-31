@@ -142,7 +142,7 @@ export const STATUS_PAGE_CSS = `:root {
   --border-strong: rgba(148, 163, 184, 0.3);
   --text-primary: #f1f5f9;
   --text-secondary: #94a3b8;
-  --text-muted: #64748b;
+  --text-muted: #94a3b8;
   --accent: #38bdf8;
   --status-operational: #10b981;
   --status-operational-bg: rgba(16, 185, 129, 0.14);
@@ -764,6 +764,7 @@ html, body {
 
 export const STATUS_PAGE_JS = `(function () {
   const REFRESH_INTERVAL_MS = 30000;
+  const VISIBILITY_THROTTLE_MS = 5000;
   const SVG_NS = "http://www.w3.org/2000/svg";
 
   const state = {
@@ -771,6 +772,10 @@ export const STATUS_PAGE_JS = `(function () {
     selectedServiceId: null,
     windowHours: 24,
     refreshTimer: null,
+    isRefreshing: false,
+    lastRefreshAtMs: 0,
+    latencyRequestSeq: 0,
+    latencyAbortController: null,
   };
 
   const els = {
@@ -875,7 +880,22 @@ export const STATUS_PAGE_JS = `(function () {
     els.kpiLatency.textContent = formatLatency(payload.summary.averageLatencyMs);
   }
 
+  function updateSelectedCardVisuals() {
+    const cards = els.servicesList.querySelectorAll(".service-card");
+    cards.forEach(function (card) {
+      const isSelected = card.getAttribute("data-service-id") === state.selectedServiceId;
+      card.classList.toggle("selected", isSelected);
+      card.setAttribute("aria-pressed", String(isSelected));
+    });
+  }
+
   function renderServices(services) {
+    const activeEl = document.activeElement;
+    const focusedServiceId =
+      activeEl && activeEl.classList && activeEl.classList.contains("service-card")
+        ? activeEl.getAttribute("data-service-id")
+        : null;
+
     clearChildren(els.servicesList);
 
     if (services.length === 0) {
@@ -886,18 +906,25 @@ export const STATUS_PAGE_JS = `(function () {
       return;
     }
 
+    let cardToRefocus = null;
+
     services.forEach(function (service) {
       const card = document.createElement("article");
       card.className = "service-card" + (service.id === state.selectedServiceId ? " selected" : "");
+      card.setAttribute("data-service-id", service.id);
       card.tabIndex = 0;
       card.setAttribute("role", "button");
       card.setAttribute("aria-pressed", String(service.id === state.selectedServiceId));
+
+      if (focusedServiceId && focusedServiceId === service.id) {
+        cardToRefocus = card;
+      }
 
       const selectService = function () {
         if (state.selectedServiceId !== service.id) {
           state.selectedServiceId = service.id;
           els.serviceSelect.value = service.id;
-          renderServices(state.statusPayload.services);
+          updateSelectedCardVisuals();
           void fetchLatency(service.id, state.windowHours);
         }
       };
@@ -976,6 +1003,10 @@ export const STATUS_PAGE_JS = `(function () {
 
       els.servicesList.appendChild(card);
     });
+
+    if (cardToRefocus) {
+      cardToRefocus.focus({ preventScroll: true });
+    }
   }
 
   function renderServiceSelect(services) {
@@ -1145,7 +1176,7 @@ export const STATUS_PAGE_JS = `(function () {
       centerLabel.setAttribute("x", String(padLeft + plotW / 2));
       centerLabel.setAttribute("y", String(height - 6));
       centerLabel.setAttribute("text-anchor", "middle");
-      centerLabel.setAttribute("fill", "#64748b");
+      centerLabel.setAttribute("fill", "#94a3b8");
       centerLabel.setAttribute("font-size", "11");
       centerLabel.textContent = formatTimestamp(points[0].timestamp);
       svg.appendChild(centerLabel);
@@ -1153,7 +1184,7 @@ export const STATUS_PAGE_JS = `(function () {
       const startLabel = document.createElementNS(SVG_NS, "text");
       startLabel.setAttribute("x", String(padLeft));
       startLabel.setAttribute("y", String(height - 6));
-      startLabel.setAttribute("fill", "#64748b");
+      startLabel.setAttribute("fill", "#94a3b8");
       startLabel.setAttribute("font-size", "11");
       startLabel.textContent = formatTimestamp(points[0].timestamp);
       svg.appendChild(startLabel);
@@ -1162,7 +1193,7 @@ export const STATUS_PAGE_JS = `(function () {
       endLabel.setAttribute("x", String(width - padRight));
       endLabel.setAttribute("y", String(height - 6));
       endLabel.setAttribute("text-anchor", "end");
-      endLabel.setAttribute("fill", "#64748b");
+      endLabel.setAttribute("fill", "#94a3b8");
       endLabel.setAttribute("font-size", "11");
       endLabel.textContent = formatTimestamp(points[points.length - 1].timestamp);
       svg.appendChild(endLabel);
@@ -1219,6 +1250,14 @@ export const STATUS_PAGE_JS = `(function () {
   }
 
   async function fetchLatency(serviceId, hours) {
+    state.latencyRequestSeq += 1;
+    const reqSeq = state.latencyRequestSeq;
+
+    if (state.latencyAbortController) {
+      state.latencyAbortController.abort();
+      state.latencyAbortController = null;
+    }
+
     if (!serviceId) {
       clearChildren(els.latencyMetrics);
       clearChildren(els.chartContainer);
@@ -1230,14 +1269,26 @@ export const STATUS_PAGE_JS = `(function () {
       return;
     }
 
+    const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+    state.latencyAbortController = controller;
+
     try {
-      const response = await fetch("/api/services/" + encodeURIComponent(serviceId) + "/latency?hours=" + encodeURIComponent(String(hours)));
+      const response = await fetch(
+        "/api/services/" + encodeURIComponent(serviceId) + "/latency?hours=" + encodeURIComponent(String(hours)),
+        controller ? { signal: controller.signal } : undefined
+      );
       if (!response.ok) {
         throw new Error("HTTP " + response.status);
       }
       const payload = await response.json();
+      if (reqSeq !== state.latencyRequestSeq) {
+        return;
+      }
       renderLatencyChart(payload);
-    } catch (_error) {
+    } catch (error) {
+      if (reqSeq !== state.latencyRequestSeq || (error && error.name === "AbortError")) {
+        return;
+      }
       clearChildren(els.chartContainer);
       const empty = document.createElement("p");
       empty.className = "empty-state";
@@ -1247,6 +1298,11 @@ export const STATUS_PAGE_JS = `(function () {
   }
 
   async function refreshAll() {
+    if (state.isRefreshing) {
+      return;
+    }
+    state.isRefreshing = true;
+    state.lastRefreshAtMs = Date.now();
     els.refreshButton.disabled = true;
     try {
       const response = await fetch("/api/status");
@@ -1285,6 +1341,7 @@ export const STATUS_PAGE_JS = `(function () {
         els.incidentsList.appendChild(incMsg);
       }
     } finally {
+      state.isRefreshing = false;
       els.refreshButton.disabled = false;
     }
   }
@@ -1310,9 +1367,7 @@ export const STATUS_PAGE_JS = `(function () {
 
   els.serviceSelect.addEventListener("change", function () {
     state.selectedServiceId = els.serviceSelect.value;
-    if (state.statusPayload) {
-      renderServices(state.statusPayload.services);
-    }
+    updateSelectedCardVisuals();
     void fetchLatency(state.selectedServiceId, state.windowHours);
   });
 
@@ -1331,7 +1386,7 @@ export const STATUS_PAGE_JS = `(function () {
   });
 
   document.addEventListener("visibilitychange", function () {
-    if (!document.hidden) {
+    if (!document.hidden && Date.now() - state.lastRefreshAtMs >= VISIBILITY_THROTTLE_MS) {
       void refreshAll();
     }
   });

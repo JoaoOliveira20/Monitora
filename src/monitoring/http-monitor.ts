@@ -29,16 +29,18 @@ function isHealthyStatusCode(statusCode: number | undefined): boolean {
 
 async function performRequest(
   target: HttpTarget,
-  url: string
+  url: string,
+  externalSignal?: AbortSignal
 ): Promise<{ statusCode?: number; failureReason?: string }> {
   const controller = new AbortController();
   const timeoutHandle = setTimeout(() => controller.abort(), target.timeoutMs);
+  const signal = externalSignal ? AbortSignal.any([controller.signal, externalSignal]) : controller.signal;
 
   try {
     const response = await fetch(url, {
       method: target.method,
       redirect: "manual",
-      signal: controller.signal,
+      signal,
     });
     const statusCode = response.status;
     await response.body?.cancel();
@@ -50,7 +52,7 @@ async function performRequest(
   }
 }
 
-export async function checkHttpTarget(target: HttpTarget): Promise<HttpCheckResult> {
+export async function checkHttpTarget(target: HttpTarget, signal?: AbortSignal): Promise<HttpCheckResult> {
   const checkedAt = new Date();
   const startedAt = performance.now();
 
@@ -69,7 +71,7 @@ export async function checkHttpTarget(target: HttpTarget): Promise<HttpCheckResu
     };
   }
 
-  const { statusCode, failureReason } = await performRequest(target, url);
+  const { statusCode, failureReason } = await performRequest(target, url, signal);
   const durationMs = Math.round(performance.now() - startedAt);
 
   if (failureReason) {

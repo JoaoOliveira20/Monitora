@@ -340,5 +340,6 @@ This section highlights the engineering work performed to evolve Monitora from a
 - [`docs/API.md`](docs/API.md) — Public HTTP API endpoints, contracts, rate limits, and security guarantees
 - [`docs/OPERATIONS.md`](docs/OPERATIONS.md) — Graceful shutdown, backups, retention tuning, and troubleshooting
 - [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) — Reproducible Linux VPS + Docker + HTTPS reverse-proxy deployment guide
+- [`docs/TECHNICAL_AUDIT.md`](docs/TECHNICAL_AUDIT.md) — Independent multi-agent technical audit report, fixes, and residual risks
 - [`docs/PROGRESS.md`](docs/PROGRESS.md) — Historical development log
 - [`docs/PROJECT_BLUEPRINT.md`](docs/PROJECT_BLUEPRINT.md) — Original project specification

@@ -284,7 +284,7 @@ test("sendAlertToDiscord builds a LOG_MATCH embed with pattern and matched line"
     assert.equal(embedData.title, "🟠 Log Pattern Matched");
     assert.equal(embedData.fields?.find((field) => field.name === "Matches")?.value, "1");
     assert.equal(embedData.fields?.find((field) => field.name === "Pattern")?.value, "ERROR");
-    assert.equal(embedData.fields?.find((field) => field.name === "Line")?.value, "ERROR disk full");
+    assert.equal(embedData.fields?.find((field) => field.name === "Line")?.value, "```text\nERROR disk full\n```");
   } finally {
     mock.restoreAll();
     delete process.env.DISCORD_NOTIFIER_TEST_WEBHOOK;
@@ -457,7 +457,38 @@ test("sendAlertToDiscord builds CHECK_ERROR, CHECK_RECOVERED, and cooldown summa
     ).embeds[0].toJSON() as { title?: string; fields?: { name: string; value: string }[] };
     assert.equal(thirdEmbed.title, "🟠 Log Pattern Summary (Cooldown)");
     assert.equal(thirdEmbed.fields?.find((field) => field.name === "Patterns")?.value, "ERROR: 4, FATAL: 1");
-    assert.equal(thirdEmbed.fields?.find((field) => field.name === "Sample line")?.value, "ERROR sample");
+    assert.equal(thirdEmbed.fields?.find((field) => field.name === "Sample line")?.value, "```text\nERROR sample\n```");
+  } finally {
+    mock.restoreAll();
+    delete process.env.DISCORD_NOTIFIER_TEST_WEBHOOK;
+  }
+});
+
+test("sendAlertToDiscord neutralizes triple backticks and wraps matchedLine in code block against Markdown injection", async () => {
+  process.env.DISCORD_NOTIFIER_TEST_WEBHOOK = FAKE_WEBHOOK_URL;
+  const sendMock = mock.method(WebhookClient.prototype, "send", async () => ({}) as never);
+  mock.method(WebhookClient.prototype, "destroy", () => {});
+
+  try {
+    await sendAlertToDiscord(
+      buildTarget(),
+      buildLogMatchEvent({
+        metadata: {
+          matchedPattern: "ERROR",
+          matchedLine: "ERROR ```[Click here](https://evil.example)```",
+          matchCount: 1,
+        },
+      })
+    );
+
+    const payload = sendMock.mock.calls[0].arguments[0] as { embeds: { toJSON(): Record<string, unknown> }[] };
+    const embedData = payload.embeds[0].toJSON() as { fields?: { name: string; value: string }[] };
+    const lineValue = embedData.fields?.find((field) => field.name === "Line")?.value ?? "";
+
+    assert.ok(lineValue.startsWith("```text\n"));
+    assert.ok(lineValue.endsWith("\n```"));
+    const inner = lineValue.slice("```text\n".length, -"\n```".length);
+    assert.equal(inner.includes("```"), false);
   } finally {
     mock.restoreAll();
     delete process.env.DISCORD_NOTIFIER_TEST_WEBHOOK;

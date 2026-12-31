@@ -204,9 +204,7 @@ export function buildPublicStatusPayload(
 
   const services: PublicServiceSummary[] = publicTargets.map((target) => {
     const state = stateStore.getState(target.id);
-    const uptime24h = repository.getUptimeSummary(target.id, since24h);
-    const uptime7d = repository.getUptimeSummary(target.id, since7d);
-    const uptime30d = repository.getUptimeSummary(target.id, since30d);
+    const uptime = repository.getMultiWindowUptimeSummary(target.id, since24h, since7d, since30d);
     const dailyBuckets = repository.getDailyUptimeBuckets(target.id, 30, now);
 
     return {
@@ -216,11 +214,7 @@ export function buildPublicStatusPayload(
       status: mapServiceStatus(target, state),
       lastCheckedAt: state?.lastCheckedAt ? state.lastCheckedAt.toISOString() : null,
       lastLatencyMs: state?.lastLatencyMs ?? null,
-      uptime: {
-        last24h: uptime24h.uptimePercent,
-        last7d: uptime7d.uptimePercent,
-        last30d: uptime30d.uptimePercent,
-      },
+      uptime,
       uptimeBars: dailyBuckets.map(mapBucketStatus),
     };
   });

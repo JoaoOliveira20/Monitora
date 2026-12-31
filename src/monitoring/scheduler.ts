@@ -3,8 +3,9 @@ import { setTimeout as delay } from "node:timers/promises";
 import type { Target } from "../config/schema.js";
 import type { CheckResult } from "../types/index.js";
 import { isAbortError } from "../utils/format.js";
+import type { TargetChecker } from "./dispatch.js";
 
-export type TargetChecker = (target: Target) => Promise<CheckResult>;
+export type { TargetChecker } from "./dispatch.js";
 
 export interface SchedulerCallbacks {
   onResult?: (target: Target, result: CheckResult) => void;
@@ -15,6 +16,8 @@ interface TargetRunner {
   target: Target;
   signature: string;
   sleepController: AbortController;
+  checkController: AbortController;
+  configChanged: boolean;
   stopped: boolean;
   promise: Promise<void>;
 }
@@ -47,7 +50,7 @@ export class Scheduler {
   }
 
   getTargets(): Target[] {
-    return this.targets;
+    return [...this.targets];
   }
 
   isAllPaused(): boolean {
@@ -73,6 +76,12 @@ export class Scheduler {
 
   updateTargets(newTargets: Target[]): void {
     this.targets = [...newTargets];
+    const activeIds = new Set(newTargets.map((target) => target.id));
+    for (const pausedId of this.pausedTargetIds) {
+      if (!activeIds.has(pausedId)) {
+        this.pausedTargetIds.delete(pausedId);
+      }
+    }
     if (!this.running) {
       return;
     }
@@ -116,14 +125,29 @@ export class Scheduler {
     return true;
   }
 
-  async stop(): Promise<void> {
+  async stop(timeoutMs?: number): Promise<void> {
     this.running = false;
     for (const runner of this.runners.values()) {
       runner.stopped = true;
       runner.sleepController.abort();
+      runner.checkController.abort();
     }
     this.runners.clear();
-    await Promise.allSettled([...this.allLoopPromises]);
+
+    if (this.allLoopPromises.size === 0) {
+      return;
+    }
+
+    const allDone = Promise.allSettled([...this.allLoopPromises]);
+    if (timeoutMs === undefined) {
+      await allDone;
+      return;
+    }
+
+    const drainTimeout = new AbortController();
+    const waitAll = allDone.finally(() => drainTimeout.abort());
+    const timeout = delay(timeoutMs, undefined, { signal: drainTimeout.signal }).catch(() => {});
+    await Promise.race([waitAll, timeout]);
   }
 
   private reconcileRunners(): void {
@@ -143,6 +167,7 @@ export class Scheduler {
       if (!nextTarget) {
         runner.stopped = true;
         runner.sleepController.abort();
+        runner.checkController.abort();
         this.runners.delete(targetId);
         continue;
       }
@@ -151,7 +176,9 @@ export class Scheduler {
       if (runner.signature !== nextSignature) {
         runner.target = nextTarget;
         runner.signature = nextSignature;
+        runner.configChanged = true;
         runner.sleepController.abort();
+        runner.checkController.abort();
       }
     }
 
@@ -163,6 +190,8 @@ export class Scheduler {
         target,
         signature: targetRunSignature(target),
         sleepController: new AbortController(),
+        checkController: new AbortController(),
+        configChanged: false,
         stopped: false,
         promise: Promise.resolve(),
       };
@@ -183,11 +212,18 @@ export class Scheduler {
     }
 
     while (this.running && !runner.stopped) {
+      runner.configChanged = false;
+      runner.checkController = new AbortController();
       const currentTarget = runner.target;
-      await this.runSingleCheck(runner, currentTarget);
+      const currentSignature = runner.signature;
+      await this.runSingleCheck(runner, currentTarget, currentSignature);
 
       if (!this.running || runner.stopped) {
         return;
+      }
+
+      if (runner.configChanged) {
+        continue;
       }
 
       runner.sleepController = new AbortController();
@@ -195,15 +231,20 @@ export class Scheduler {
     }
   }
 
-  private async runSingleCheck(runner: TargetRunner, target: Target): Promise<void> {
+  private async runSingleCheck(runner: TargetRunner, target: Target, signature: string): Promise<void> {
     const checkPromise = (async () => {
       try {
-        const result = await this.checkTarget(target);
-        if (!runner.stopped && this.running && !this.isTargetPaused(target.id)) {
+        const result = await this.checkTarget(target, runner.checkController.signal);
+        if (
+          !runner.stopped &&
+          this.running &&
+          !this.isTargetPaused(target.id) &&
+          runner.signature === signature
+        ) {
           this.callbacks.onResult?.(target, result);
         }
       } catch (error) {
-        if (!runner.stopped && this.running) {
+        if (!runner.stopped && this.running && runner.signature === signature && !isAbortError(error)) {
           this.callbacks.onCheckError?.(target, error);
         }
       }

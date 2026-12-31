@@ -2,6 +2,7 @@ import { open, type FileHandle } from "node:fs/promises";
 import { performance } from "node:perf_hooks";
 
 import type { LogTarget } from "../config/schema.js";
+import { redactSensitiveText } from "../notifications/types.js";
 import type { CheckResult, LogCheckMetadata } from "../types/index.js";
 
 export type LogCheckResult = CheckResult<LogCheckMetadata>;
@@ -24,11 +25,12 @@ const NEWLINE_BYTE = 0x0a;
 const FINGERPRINT_BYTE_LENGTH = 64;
 const MAX_READ_BYTES_PER_CHECK = 4 * 1024 * 1024;
 
-function truncateLine(line: string): string {
-  if (line.length <= MAX_MATCHED_LINE_LENGTH) {
-    return line;
+function sanitizeAndTruncateLine(line: string): string {
+  const redacted = redactSensitiveText(line);
+  if (redacted.length <= MAX_MATCHED_LINE_LENGTH) {
+    return redacted;
   }
-  return `${line.slice(0, MAX_MATCHED_LINE_LENGTH)}…`;
+  return `${redacted.slice(0, MAX_MATCHED_LINE_LENGTH)}…`;
 }
 
 function findMatch(line: string, patterns: string[]): string | undefined {
@@ -136,11 +138,21 @@ async function readNewLinesFromHandle(
 
 export class LogMonitor {
   private readonly state: Map<string, LogReadState>;
+  private readonly targetPaths = new Map<string, string>();
   private readonly onStateChange?: (targetId: string, readState: LogReadState) => void;
 
   constructor(options: LogMonitorOptions = {}) {
     this.state = new Map(options.initialStates);
     this.onStateChange = options.onStateChange;
+  }
+
+  pruneTargets(activeIds: ReadonlySet<string>): void {
+    for (const targetId of this.state.keys()) {
+      if (!activeIds.has(targetId)) {
+        this.state.delete(targetId);
+        this.targetPaths.delete(targetId);
+      }
+    }
   }
 
   private saveState(targetId: string, readState: LogReadState): void {
@@ -187,8 +199,11 @@ export class LogMonitor {
 
       const fileSize = Number(stats.size);
       const inode = stats.ino.toString();
+      const previousPath = this.targetPaths.get(target.id);
+      const pathChanged = previousPath !== undefined && previousPath !== target.path;
+      this.targetPaths.set(target.id, target.path);
 
-      if (previous === undefined) {
+      if (previous === undefined || pathChanged) {
         const fingerprint = await readTailFingerprint(handle, fileSize);
         this.saveState(target.id, {
           offset: fileSize,
@@ -205,16 +220,19 @@ export class LogMonitor {
       const rotatedByFingerprint =
         !rotatedByInode && !truncated && !rotatedByMissing ? await hasTailChanged(handle, previous) : false;
 
-      const startOffset = rotatedByInode || truncated || rotatedByMissing || rotatedByFingerprint ? 0 : previous.offset;
+      const rotated = rotatedByInode || truncated || rotatedByMissing || rotatedByFingerprint;
+      const startOffset = rotated ? 0 : previous.offset;
 
       if (fileSize <= startOffset) {
-        const fingerprint = await readTailFingerprint(handle, startOffset);
-        this.saveState(target.id, {
-          offset: startOffset,
-          inode,
-          tailBytesHex: fingerprint.tailBytesHex,
-          tailLength: fingerprint.tailLength,
-        });
+        if (rotated) {
+          const fingerprint = await readTailFingerprint(handle, startOffset);
+          this.saveState(target.id, {
+            offset: startOffset,
+            inode,
+            tailBytesHex: fingerprint.tailBytesHex,
+            tailLength: fingerprint.tailLength,
+          });
+        }
         return buildResult(true, undefined, { matchCount: 0 });
       }
 
@@ -222,12 +240,21 @@ export class LogMonitor {
       const nextOffset = startOffset + readResult.bytesRead;
       const fingerprint = await readTailFingerprint(handle, nextOffset);
 
-      this.saveState(target.id, {
-        offset: nextOffset,
-        inode,
-        tailBytesHex: fingerprint.tailBytesHex,
-        tailLength: fingerprint.tailLength,
-      });
+      if (nextOffset > 0 && fingerprint.tailLength === 0) {
+        this.saveState(target.id, {
+          offset: 0,
+          inode,
+          tailBytesHex: "",
+          tailLength: 0,
+        });
+      } else {
+        this.saveState(target.id, {
+          offset: nextOffset,
+          inode,
+          tailBytesHex: fingerprint.tailBytesHex,
+          tailLength: fingerprint.tailLength,
+        });
+      }
 
       const matches = readResult.lines
         .map((line) => ({ line, pattern: findMatch(line, target.patterns) }))
@@ -245,7 +272,7 @@ export class LogMonitor {
       const [firstMatch] = matches;
       return buildResult(false, describeMatchesError(firstMatch.pattern, matches.length, patternCounts), {
         matchedPattern: firstMatch.pattern,
-        matchedLine: truncateLine(firstMatch.line),
+        matchedLine: sanitizeAndTruncateLine(firstMatch.line),
         matchCount: matches.length,
         patternCounts,
       });

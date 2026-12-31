@@ -59,15 +59,64 @@ function calculateMemoryPercent(samples: PrometheusSample[]): number | undefined
   return Math.max(0, Math.min(100, ((total - available) / total) * 100));
 }
 
-function calculateDiskPercent(samples: PrometheusSample[], mountpoint: string): number | undefined {
-  const size = findSample(samples, "node_filesystem_size_bytes", { mountpoint })?.value;
-  const avail = findSample(samples, "node_filesystem_avail_bytes", { mountpoint })?.value;
+const MAX_METRICS_BYTES = 5 * 1024 * 1024;
+const VIRTUAL_FILESYSTEM_TYPES = new Set(["rootfs", "tmpfs", "devtmpfs", "squashfs", "overlay", "proc", "sysfs"]);
 
-  if (size === undefined || avail === undefined || size <= 0) {
+function calculateDiskPercent(samples: PrometheusSample[], mountpoint: string): number | undefined {
+  const sizeSamples = findSamples(samples, "node_filesystem_size_bytes").filter(
+    (sample) => sample.labels.mountpoint === mountpoint && sample.value > 0
+  );
+  if (sizeSamples.length === 0) {
     return undefined;
   }
 
-  return Math.max(0, Math.min(100, ((size - avail) / size) * 100));
+  const preferredSize =
+    sizeSamples.find((sample) => !sample.labels.fstype || !VIRTUAL_FILESYSTEM_TYPES.has(sample.labels.fstype)) ??
+    sizeSamples[0];
+
+  const availFilter: Record<string, string> = { mountpoint };
+  if (preferredSize.labels.device) {
+    availFilter.device = preferredSize.labels.device;
+  }
+  const avail =
+    findSample(samples, "node_filesystem_avail_bytes", availFilter)?.value ??
+    findSample(samples, "node_filesystem_avail_bytes", { mountpoint })?.value;
+
+  if (avail === undefined) {
+    return undefined;
+  }
+
+  return Math.max(0, Math.min(100, ((preferredSize.value - avail) / preferredSize.value) * 100));
+}
+
+async function readResponseTextWithLimit(response: Response, maxBytes: number): Promise<string> {
+  if (!response.body) {
+    return "";
+  }
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) {
+        break;
+      }
+      if (value) {
+        totalBytes += value.byteLength;
+        if (totalBytes > maxBytes) {
+          await reader.cancel();
+          throw new Error("METRICS_PAYLOAD_TOO_LARGE");
+        }
+        chunks.push(value);
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  return Buffer.concat(chunks, totalBytes).toString("utf-8");
 }
 
 function exceedsThreshold(value: number | undefined, threshold: number | undefined): boolean {
@@ -99,7 +148,15 @@ export class HostMonitor {
     this.onSnapshotChange = options.onSnapshotChange;
   }
 
-  async checkTarget(target: HostTarget): Promise<HostCheckResult> {
+  pruneTargets(activeIds: ReadonlySet<string>): void {
+    for (const targetId of this.previousCpuSnapshots.keys()) {
+      if (!activeIds.has(targetId)) {
+        this.previousCpuSnapshots.delete(targetId);
+      }
+    }
+  }
+
+  async checkTarget(target: HostTarget, signal?: AbortSignal): Promise<HostCheckResult> {
     const checkedAt = new Date();
     const startedAt = performance.now();
 
@@ -118,7 +175,7 @@ export class HostMonitor {
       metadata,
     });
 
-    const fetchResult = await this.fetchMetrics(target);
+    const fetchResult = await this.fetchMetrics(target, signal);
     if (fetchResult.failureReason !== undefined) {
       return buildResult(false, fetchResult.failureReason, {}, true);
     }
@@ -158,21 +215,37 @@ export class HostMonitor {
     };
   }
 
-  private async fetchMetrics(target: HostTarget): Promise<{ text: string; failureReason?: undefined } | { text?: undefined; failureReason: string }> {
+  private async fetchMetrics(
+    target: HostTarget,
+    externalSignal?: AbortSignal
+  ): Promise<{ text: string; failureReason?: undefined } | { text?: undefined; failureReason: string }> {
     const controller = new AbortController();
     const timeoutHandle = setTimeout(() => controller.abort(), target.timeoutMs);
+    const signal = externalSignal ? AbortSignal.any([controller.signal, externalSignal]) : controller.signal;
 
     try {
       const response = await fetch(target.metricsUrl, {
         redirect: "manual",
-        signal: controller.signal,
+        signal,
       });
       if (!response.ok) {
         await response.body?.cancel();
         return { failureReason: `unexpected HTTP status ${response.status}` };
       }
-      return { text: await response.text() };
+      const contentLengthHeader = response.headers.get("content-length");
+      if (contentLengthHeader) {
+        const declaredBytes = Number(contentLengthHeader);
+        if (Number.isFinite(declaredBytes) && declaredBytes > MAX_METRICS_BYTES) {
+          await response.body?.cancel();
+          return { failureReason: `metrics response exceeded ${MAX_METRICS_BYTES} byte limit` };
+        }
+      }
+      const text = await readResponseTextWithLimit(response, MAX_METRICS_BYTES);
+      return { text };
     } catch (error) {
+      if (error instanceof Error && error.message === "METRICS_PAYLOAD_TOO_LARGE") {
+        return { failureReason: `metrics response exceeded ${MAX_METRICS_BYTES} byte limit` };
+      }
       return { failureReason: describeFetchFailure(error, target.timeoutMs) };
     } finally {
       clearTimeout(timeoutHandle);

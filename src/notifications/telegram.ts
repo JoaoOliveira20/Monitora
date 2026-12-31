@@ -1,11 +1,12 @@
 import type { Target } from "../config/schema.js";
-import type { NotifierResult } from "../discord/notifier.js";
 import { describeFetchFailure } from "../monitoring/network-errors.js";
 import type { AlertEvent } from "../types/index.js";
 import { formatDuration } from "../utils/format.js";
+import { redactSensitiveText, type NotifierResult } from "./types.js";
 
 const TELEGRAM_TIMEOUT_MS = 10_000;
 const MAX_FIELD_LENGTH = 800;
+const MAX_TELEGRAM_MESSAGE_LENGTH = 4096;
 const MAX_RETRY_AFTER_MS = 60_000;
 const PERMANENT_HTTP_STATUSES = new Set([400, 401, 403, 404, 405]);
 const VALID_BOT_TOKEN_PATTERN = /^\d+:[A-Za-z0-9_-]{20,}$/;
@@ -15,6 +16,7 @@ export interface TelegramSendOptions {
   apiBaseUrl?: string;
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
+  signal?: AbortSignal;
 }
 
 function escapeHtml(text: string): string {
@@ -26,11 +28,19 @@ function safeField(text: string, maxLength: number = MAX_FIELD_LENGTH): string {
   return escapeHtml(truncated);
 }
 
-function redactTelegramTokens(text: string): string {
-  return text.replace(/bot\d+:[A-Za-z0-9_-]+/g, "bot[REDACTED]");
+function enforceTelegramLengthLimit(html: string): string {
+  if (html.length <= MAX_TELEGRAM_MESSAGE_LENGTH) {
+    return html;
+  }
+  const plainFallback = html.replace(/<\/?(?:b|code)>/g, "");
+  return `${plainFallback.slice(0, MAX_TELEGRAM_MESSAGE_LENGTH - 1)}…`;
 }
 
 export function formatTelegramMessage(event: AlertEvent): string {
+  return enforceTelegramLengthLimit(buildTelegramHtml(event));
+}
+
+function buildTelegramHtml(event: AlertEvent): string {
   const safeName = safeField(event.targetName, 200);
   const timeStr = event.occurredAt.toISOString().replace("T", " ").slice(0, 19) + " UTC";
 
@@ -201,6 +211,7 @@ export async function sendAlertToTelegram(
 
   const controller = new AbortController();
   const timeoutHandle = setTimeout(() => controller.abort(), timeoutMs);
+  const signal = options.signal ? AbortSignal.any([controller.signal, options.signal]) : controller.signal;
 
   try {
     const response = await fetchFn(endpoint, {
@@ -213,7 +224,7 @@ export async function sendAlertToTelegram(
         disable_web_page_preview: true,
       }),
       redirect: "manual",
-      signal: controller.signal,
+      signal,
     });
 
     if (response.ok) {
@@ -241,7 +252,7 @@ export async function sendAlertToTelegram(
     return {
       success: false,
       permanent: false,
-      error: redactTelegramTokens(`Telegram delivery failed: ${describeFetchFailure(error, timeoutMs)}`),
+      error: redactSensitiveText(`Telegram delivery failed: ${describeFetchFailure(error, timeoutMs)}`),
     };
   } finally {
     clearTimeout(timeoutHandle);

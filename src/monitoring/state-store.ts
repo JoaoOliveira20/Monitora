@@ -126,6 +126,14 @@ export class StateStore {
     return [...this.states.values()];
   }
 
+  pruneTargets(activeIds: ReadonlySet<string>): void {
+    for (const targetId of this.states.keys()) {
+      if (!activeIds.has(targetId)) {
+        this.states.delete(targetId);
+      }
+    }
+  }
+
   recordAlertSent(
     targetId: string,
     sentAt: Date,

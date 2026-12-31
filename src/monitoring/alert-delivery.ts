@@ -1,8 +1,8 @@
 import { setTimeout as delay } from "node:timers/promises";
 
 import type { Target } from "../config/schema.js";
-import type { NotifierResult } from "../discord/notifier.js";
 import type { NotificationChannel } from "../notifications/channels.js";
+import { redactSensitiveText, type NotifierResult } from "../notifications/types.js";
 import type { AlertEvent, AlertEventType } from "../types/index.js";
 import { isAbortError } from "../utils/format.js";
 import type { StateStore } from "./state-store.js";
@@ -28,12 +28,19 @@ export interface AlertDeliveryOptions {
   maxRetryAfterMs?: number;
   maxPendingRetryDelayMs?: number;
   maxDeliveredHistory?: number;
+  permanentFailureCooldownMs?: number;
   sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
   now?: () => Date;
   onError?: (targetId: string, message: string) => void;
   onPendingChange?: (lockKey: string, delivery: PendingDelivery) => void;
   onPendingDelete?: (lockKey: string) => void;
-  onDelivered?: (dedupKey: string, targetId: string, event: AlertEvent, deliveredAt: Date) => void;
+  onDelivered?: (
+    dedupKey: string,
+    targetId: string,
+    event: AlertEvent,
+    deliveredAt: Date,
+    isFirstChannelDelivery: boolean
+  ) => void;
 }
 
 const DEFAULT_MAX_ATTEMPTS = 4;
@@ -42,6 +49,7 @@ const DEFAULT_MAX_DELAY_MS = 30_000;
 const DEFAULT_MAX_RETRY_AFTER_MS = 60_000;
 const DEFAULT_MAX_PENDING_RETRY_DELAY_MS = 300_000;
 const DEFAULT_MAX_DELIVERED_HISTORY = 500;
+const DEFAULT_PERMANENT_FAILURE_COOLDOWN_MS = 15 * 60_000;
 const DEFAULT_CHANNEL_NAME = "default";
 
 const SUPERSEDED_EVENT_TYPES: Partial<Record<AlertEventType, AlertEventType[]>> = {
@@ -92,6 +100,14 @@ function extractChannelFromDedupKey(dedupKey: string, knownChannelNames: Set<str
   return knownChannelNames.has(prefix) ? prefix : undefined;
 }
 
+function extractBaseEventKey(dedupKey: string, knownChannelNames: Set<string>): string {
+  const channelPrefix = extractChannelFromDedupKey(dedupKey, knownChannelNames);
+  if (channelPrefix) {
+    return dedupKey.slice(channelPrefix.length + 1);
+  }
+  return dedupKey;
+}
+
 export class AlertDeliveryService {
   private readonly channels: NotificationChannel[];
   private readonly channelByName: Map<string, NotificationChannel>;
@@ -102,6 +118,7 @@ export class AlertDeliveryService {
   private readonly maxRetryAfterMs: number;
   private readonly maxPendingRetryDelayMs: number;
   private readonly maxDeliveredHistory: number;
+  private readonly permanentFailureCooldownMs: number;
   private readonly sleepFn: (ms: number, signal: AbortSignal) => Promise<void>;
   private readonly nowFn: () => Date;
   private readonly onError?: (targetId: string, message: string) => void;
@@ -111,13 +128,15 @@ export class AlertDeliveryService {
     dedupKey: string,
     targetId: string,
     event: AlertEvent,
-    deliveredAt: Date
+    deliveredAt: Date,
+    isFirstChannelDelivery: boolean
   ) => void;
 
   private readonly activeLockKeys = new Set<string>();
   private readonly deliveredKeys = new Set<string>();
   private readonly recordedBaseEventKeys = new Set<string>();
   private readonly pendingDeliveries = new Map<string, PendingDelivery>();
+  private readonly permanentFailureUntil = new Map<string, number>();
   private readonly inFlightPromises = new Set<Promise<DeliveryOutcome>>();
   private abortController = new AbortController();
   private stopped = false;
@@ -148,6 +167,7 @@ export class AlertDeliveryService {
     this.maxRetryAfterMs = options.maxRetryAfterMs ?? DEFAULT_MAX_RETRY_AFTER_MS;
     this.maxPendingRetryDelayMs = options.maxPendingRetryDelayMs ?? DEFAULT_MAX_PENDING_RETRY_DELAY_MS;
     this.maxDeliveredHistory = options.maxDeliveredHistory ?? DEFAULT_MAX_DELIVERED_HISTORY;
+    this.permanentFailureCooldownMs = options.permanentFailureCooldownMs ?? DEFAULT_PERMANENT_FAILURE_COOLDOWN_MS;
     this.sleepFn = options.sleep ?? defaultSleep;
     this.nowFn = options.now ?? (() => new Date());
     this.onError = options.onError;
@@ -164,6 +184,10 @@ export class AlertDeliveryService {
     return this.deliveredKeys.has(dedupKey);
   }
 
+  clearPermanentFailureCooldowns(): void {
+    this.permanentFailureUntil.clear();
+  }
+
   hasActiveOrPending(targetId: string, eventType: AlertEventType, target?: Target): boolean {
     const applicable = target
       ? this.channels.filter((channel) => channel.isConfiguredFor(target))
@@ -173,7 +197,7 @@ export class AlertDeliveryService {
       return false;
     }
 
-    return applicable.every((channel) => {
+    return applicable.some((channel) => {
       const channelTag = this.isMultiChannel ? channel.name : undefined;
       const lockKey = buildActiveLockKey(targetId, eventType, undefined, channelTag);
       return this.activeLockKeys.has(lockKey) || this.pendingDeliveries.has(lockKey);
@@ -203,8 +227,10 @@ export class AlertDeliveryService {
   }
 
   restoreDeliveredKeys(keys: string[]): void {
+    const channelNames = new Set(this.channels.map((channel) => channel.name));
     for (const key of keys) {
       this.rememberDeliveredKey(key);
+      this.rememberBaseEventKey(extractBaseEventKey(key, channelNames));
     }
     for (const [lockKey, pending] of this.pendingDeliveries.entries()) {
       if (this.deliveredKeys.has(pending.dedupKey)) {
@@ -248,7 +274,10 @@ export class AlertDeliveryService {
     return outcomesPromise;
   }
 
-  async retryDueDeliveries(targetsById: Map<string, Target>): Promise<void> {
+  async retryDueDeliveries(
+    targetsById: Map<string, Target>,
+    isPaused?: (targetId: string) => boolean
+  ): Promise<void> {
     if (this.stopped) {
       return;
     }
@@ -265,11 +294,14 @@ export class AlertDeliveryService {
       if (this.activeLockKeys.has(lockKey)) {
         continue;
       }
+      if (isPaused?.(pending.targetId)) {
+        continue;
+      }
       if (pending.nextRetryAt.getTime() > now.getTime()) {
         continue;
       }
       const target = targetsById.get(pending.targetId);
-      if (!target) {
+      if (!target || !target.enabled) {
         this.removePending(lockKey);
         continue;
       }
@@ -331,6 +363,14 @@ export class AlertDeliveryService {
 
     if (this.deliveredKeys.has(dedupKey) || this.activeLockKeys.has(lockKey) || this.pendingDeliveries.has(lockKey)) {
       return Promise.resolve("deduplicated");
+    }
+
+    const suppressedUntil = this.permanentFailureUntil.get(lockKey);
+    if (suppressedUntil !== undefined) {
+      if (this.nowFn().getTime() < suppressedUntil) {
+        return Promise.resolve("permanent_failure");
+      }
+      this.permanentFailureUntil.delete(lockKey);
     }
 
     const deliveryPromise = this.executeDelivery(channel, channelTag, target, event, dedupKey, lockKey, 0);
@@ -414,6 +454,10 @@ export class AlertDeliveryService {
   ): Promise<DeliveryOutcome> {
     this.activeLockKeys.add(lockKey);
 
+    if (previousAttempts === 0) {
+      this.storePending(lockKey, dedupKey, target.id, channelTag, event, 0, "delivery in progress", 0);
+    }
+
     let lastError = "unknown delivery error";
     let attemptsInBatch = 0;
 
@@ -433,20 +477,21 @@ export class AlertDeliveryService {
           result = {
             success: false,
             permanent: false,
-            error: error instanceof Error ? error.message : String(error),
+            error: redactSensitiveText(error instanceof Error ? error.message : String(error)),
           };
         }
 
         if (result.success) {
           const deliveredAt = this.nowFn();
           this.removePending(lockKey);
+          this.permanentFailureUntil.delete(lockKey);
           this.rememberDeliveredKey(dedupKey);
           const baseKey = buildAlertDedupKey(event);
           const isFirstChannelDelivery = !this.recordedBaseEventKeys.has(baseKey);
           if (isFirstChannelDelivery) {
             this.rememberBaseEventKey(baseKey);
           }
-          this.onDelivered?.(dedupKey, target.id, event, deliveredAt);
+          this.onDelivered?.(dedupKey, target.id, event, deliveredAt, isFirstChannelDelivery);
           if (isFirstChannelDelivery) {
             const sslCondition = event.type === "SSL_ALERT" ? event.metadata.condition : undefined;
             this.stateStore.recordAlertSent(target.id, deliveredAt, event.type, sslCondition);
@@ -454,10 +499,13 @@ export class AlertDeliveryService {
           return "delivered";
         }
 
-        lastError = result.error ?? "failed to deliver notification";
+        lastError = redactSensitiveText(result.error ?? "failed to deliver notification");
 
         if (result.permanent) {
           this.removePending(lockKey);
+          if (this.permanentFailureCooldownMs > 0) {
+            this.permanentFailureUntil.set(lockKey, this.nowFn().getTime() + this.permanentFailureCooldownMs);
+          }
           this.onError?.(target.id, `[${channel.name}] permanent alert delivery failure: ${lastError}`);
           return "permanent_failure";
         }
@@ -480,7 +528,7 @@ export class AlertDeliveryService {
               );
               return "aborted";
             }
-            lastError = error instanceof Error ? error.message : String(error);
+            lastError = redactSensitiveText(error instanceof Error ? error.message : String(error));
             break;
           }
         }
@@ -511,9 +559,11 @@ export class AlertDeliveryService {
     channelName: string | undefined,
     event: AlertEvent,
     totalAttempts: number,
-    lastError: string
+    lastError: string,
+    delayOverrideMs?: number
   ): void {
-    const nextRetryAt = new Date(this.nowFn().getTime() + this.computeNextPendingRetryDelayMs(totalAttempts));
+    const delayMs = delayOverrideMs ?? this.computeNextPendingRetryDelayMs(totalAttempts);
+    const nextRetryAt = new Date(this.nowFn().getTime() + delayMs);
     const delivery: PendingDelivery = {
       dedupKey,
       targetId,

@@ -139,14 +139,47 @@ function requireUrlString(value: string, context: string): string {
   return value;
 }
 
+const MAX_INTERVAL_SECONDS = 86_400;
+const MAX_TIMEOUT_MS = 60_000;
+const MAX_COOLDOWN_SECONDS = 604_800;
+const ALLOWED_HTTP_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
+
+function requireBoundedPositiveInteger(value: unknown, max: number, context: string): number {
+  const parsed = requirePositiveInteger(value, context);
+  if (parsed > max) {
+    throw new ConfigValidationError(`${context} must be less than or equal to ${max}`);
+  }
+  return parsed;
+}
+
+function resolveBoundedPositiveIntegerWithDefault(
+  value: unknown,
+  fallback: number,
+  max: number,
+  context: string
+): number {
+  if (value === undefined) {
+    return fallback;
+  }
+  return requireBoundedPositiveInteger(value, max, context);
+}
+
 function parseTargetDefaults(raw: unknown): TargetDefaults {
   const record = asRecord(raw, "defaults");
   return {
-    intervalSeconds: requirePositiveInteger(record.intervalSeconds, "defaults.intervalSeconds"),
-    timeoutMs: requirePositiveInteger(record.timeoutMs, "defaults.timeoutMs"),
+    intervalSeconds: requireBoundedPositiveInteger(
+      record.intervalSeconds,
+      MAX_INTERVAL_SECONDS,
+      "defaults.intervalSeconds"
+    ),
+    timeoutMs: requireBoundedPositiveInteger(record.timeoutMs, MAX_TIMEOUT_MS, "defaults.timeoutMs"),
     failureThreshold: requirePositiveInteger(record.failureThreshold, "defaults.failureThreshold"),
     recoveryThreshold: requirePositiveInteger(record.recoveryThreshold, "defaults.recoveryThreshold"),
-    cooldownSeconds: requirePositiveInteger(record.cooldownSeconds, "defaults.cooldownSeconds"),
+    cooldownSeconds: requireBoundedPositiveInteger(
+      record.cooldownSeconds,
+      MAX_COOLDOWN_SECONDS,
+      "defaults.cooldownSeconds"
+    ),
   };
 }
 
@@ -184,12 +217,18 @@ function parseTargetCommon(
     name: requireString(record.name, `${context}.name`),
     enabled: requireBoolean(record.enabled, `${context}.enabled`),
     public: optionalBoolean(record.public, defaultPublic, `${context}.public`),
-    intervalSeconds: resolvePositiveIntegerWithDefault(
+    intervalSeconds: resolveBoundedPositiveIntegerWithDefault(
       record.intervalSeconds,
       defaults.intervalSeconds,
+      MAX_INTERVAL_SECONDS,
       `${context}.intervalSeconds`
     ),
-    timeoutMs: resolvePositiveIntegerWithDefault(record.timeoutMs, defaults.timeoutMs, `${context}.timeoutMs`),
+    timeoutMs: resolveBoundedPositiveIntegerWithDefault(
+      record.timeoutMs,
+      defaults.timeoutMs,
+      MAX_TIMEOUT_MS,
+      `${context}.timeoutMs`
+    ),
     failureThreshold: resolvePositiveIntegerWithDefault(
       record.failureThreshold,
       defaults.failureThreshold,
@@ -200,9 +239,10 @@ function parseTargetCommon(
       defaults.recoveryThreshold,
       `${context}.recoveryThreshold`
     ),
-    cooldownSeconds: resolvePositiveIntegerWithDefault(
+    cooldownSeconds: resolveBoundedPositiveIntegerWithDefault(
       record.cooldownSeconds,
       defaults.cooldownSeconds,
+      MAX_COOLDOWN_SECONDS,
       `${context}.cooldownSeconds`
     ),
     discordChannelId: optionalString(record.discordChannelId, `${context}.discordChannelId`),
@@ -226,9 +266,12 @@ function parseHttpTarget(record: JsonRecord, common: TargetCommon, context: stri
     requireUrlString(url, `${context}.url`);
   }
 
-  const method = optionalString(record.method, `${context}.method`) ?? "GET";
+  const rawMethod = (optionalString(record.method, `${context}.method`) ?? "GET").toUpperCase();
+  if (!ALLOWED_HTTP_METHODS.has(rawMethod)) {
+    throw new ConfigValidationError(`${context}.method must be one of "GET", "HEAD", "OPTIONS"`);
+  }
 
-  return { ...common, type: "http", url, urlEnv, method };
+  return { ...common, type: "http", url, urlEnv, method: rawMethod };
 }
 
 function parseLogTarget(record: JsonRecord, common: TargetCommon, context: string): LogTarget {
@@ -348,6 +391,9 @@ function assertUniqueTargetIds(targets: Target[]): void {
 export function parseMonitoraConfig(raw: unknown): MonitoraConfig {
   const record = asRecord(raw, "config");
   const version = requirePositiveInteger(record.version, "config.version");
+  if (version !== 1) {
+    throw new ConfigValidationError(`config.version must be 1, got ${version}`);
+  }
   const defaults = parseTargetDefaults(record.defaults);
 
   if (!Array.isArray(record.targets)) {

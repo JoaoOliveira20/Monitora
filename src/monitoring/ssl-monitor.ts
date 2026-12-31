@@ -10,6 +10,7 @@ export type SslCheckResult = CheckResult<SslCheckMetadata>;
 export interface SslCheckOptions {
   ca?: string | Buffer | Array<string | Buffer>;
   now?: () => Date;
+  signal?: AbortSignal;
 }
 
 const MS_PER_DAY = 86_400_000;
@@ -89,12 +90,19 @@ function inspectTlsCertificate(
   host: string,
   port: number,
   timeoutMs: number,
-  ca?: string | Buffer | Array<string | Buffer>
+  ca?: string | Buffer | Array<string | Buffer>,
+  signal?: AbortSignal
 ): Promise<{
   peerCert: PeerCertificate;
   authorized: boolean;
   authorizationError?: string;
 }> {
+  if (signal?.aborted) {
+    const abortError = new Error("TLS inspection aborted");
+    abortError.name = "AbortError";
+    return Promise.reject(abortError);
+  }
+
   return new Promise((resolvePromise, rejectPromise) => {
     let settled = false;
 
@@ -106,11 +114,24 @@ function inspectTlsCertificate(
       ca,
     });
 
+    const onAbort = (): void => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      clearTimeout(timeoutHandle);
+      socket.destroy();
+      const abortError = new Error("TLS inspection aborted");
+      abortError.name = "AbortError";
+      rejectPromise(abortError);
+    };
+
     const timeoutHandle = setTimeout(() => {
       if (settled) {
         return;
       }
       settled = true;
+      signal?.removeEventListener("abort", onAbort);
       socket.destroy();
       const timeoutError = new Error(`TLS connection timed out after ${timeoutMs}ms`);
       timeoutError.name = "TimeoutError";
@@ -119,8 +140,11 @@ function inspectTlsCertificate(
 
     const cleanup = (): void => {
       clearTimeout(timeoutHandle);
+      signal?.removeEventListener("abort", onAbort);
       socket.destroy();
     };
+
+    signal?.addEventListener("abort", onAbort, { once: true });
 
     socket.once("secureConnect", () => {
       if (settled) {
@@ -204,7 +228,7 @@ export async function checkSslTarget(target: SslTarget, options: SslCheckOptions
 
   let tlsInfo: { peerCert: PeerCertificate; authorized: boolean; authorizationError?: string };
   try {
-    tlsInfo = await inspectTlsCertificate(host, port, target.timeoutMs, options.ca);
+    tlsInfo = await inspectTlsCertificate(host, port, target.timeoutMs, options.ca, options.signal);
   } catch (error) {
     return buildResult(
       false,

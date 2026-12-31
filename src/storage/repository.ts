@@ -369,6 +369,15 @@ export class PersistenceRepository {
       );
   }
 
+  ping(): boolean {
+    try {
+      const row = this.db.prepare("SELECT 1 AS ok").get() as { ok?: number } | undefined;
+      return row?.ok === 1;
+    } catch {
+      return false;
+    }
+  }
+
   getCheckHistory(targetId: string, since: Date, limit: number = 500): CheckHistoryRecord[] {
     const rows = this.db
       .prepare(
@@ -415,10 +424,54 @@ export class PersistenceRepository {
     return { totalChecks, successfulChecks, uptimePercent, averageLatencyMs };
   }
 
+  getMultiWindowUptimeSummary(
+    targetId: string,
+    since24h: Date,
+    since7d: Date,
+    since30d: Date
+  ): { last24h: number | null; last7d: number | null; last30d: number | null } {
+    const row = this.db
+      .prepare(
+        `SELECT
+           SUM(CASE WHEN checked_at >= ? THEN 1 ELSE 0 END) AS total_24h,
+           SUM(CASE WHEN checked_at >= ? AND success = 1 THEN 1 ELSE 0 END) AS ok_24h,
+           SUM(CASE WHEN checked_at >= ? THEN 1 ELSE 0 END) AS total_7d,
+           SUM(CASE WHEN checked_at >= ? AND success = 1 THEN 1 ELSE 0 END) AS ok_7d,
+           COUNT(*) AS total_30d,
+           SUM(CASE WHEN success = 1 THEN 1 ELSE 0 END) AS ok_30d
+         FROM check_history
+         WHERE target_id = ? AND checked_at >= ? AND is_check_error = 0`
+      )
+      .get(
+        since24h.getTime(),
+        since24h.getTime(),
+        since7d.getTime(),
+        since7d.getTime(),
+        targetId,
+        since30d.getTime()
+      ) as Record<string, unknown> | undefined;
+
+    const toPct = (okVal: unknown, totalVal: unknown): number | null => {
+      const total = Number(totalVal ?? 0);
+      if (total <= 0) {
+        return null;
+      }
+      const ok = Number(okVal ?? 0);
+      return Number(((ok / total) * 100).toFixed(2));
+    };
+
+    return {
+      last24h: toPct(row?.ok_24h, row?.total_24h),
+      last7d: toPct(row?.ok_7d, row?.total_7d),
+      last30d: toPct(row?.ok_30d, row?.total_30d),
+    };
+  }
+
   getDailyUptimeBuckets(targetId: string, days: number = 30, now: Date = new Date()): DailyUptimeBucket[] {
     const safeDays = Math.max(1, Math.min(90, Math.floor(days)));
     const todayUtcStartMs = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
     const startMs = todayUtcStartMs - (safeDays - 1) * MS_PER_DAY;
+    const endExclusiveMs = todayUtcStartMs + MS_PER_DAY;
 
     const rows = this.db
       .prepare(
@@ -427,11 +480,11 @@ export class PersistenceRepository {
            COUNT(*) AS total_checks,
            COALESCE(SUM(CASE WHEN success = 1 THEN 1 ELSE 0 END), 0) AS successful_checks
          FROM check_history
-         WHERE target_id = ? AND checked_at >= ? AND is_check_error = 0
+         WHERE target_id = ? AND checked_at >= ? AND checked_at < ? AND is_check_error = 0
          GROUP BY day_start_ms
          ORDER BY day_start_ms ASC`
       )
-      .all(targetId, startMs) as Record<string, unknown>[];
+      .all(targetId, startMs, endExclusiveMs) as Record<string, unknown>[];
 
     const byDay = new Map<number, { totalChecks: number; successfulChecks: number }>();
     for (const row of rows) {
@@ -494,7 +547,7 @@ export class PersistenceRepository {
     const rows = this.db
       .prepare(
         `SELECT
-           CAST(((checked_at - ?) / ?) AS INTEGER) AS bucket_index,
+           MIN(? - 1, CAST(((checked_at - ?) / ?) AS INTEGER)) AS bucket_index,
            CAST(AVG(checked_at) AS INTEGER) AS avg_checked_at,
            CAST(ROUND(AVG(duration_ms)) AS INTEGER) AS avg_duration_ms,
            MIN(success) AS all_success
@@ -504,7 +557,7 @@ export class PersistenceRepository {
          ORDER BY bucket_index ASC
          LIMIT ?`
       )
-      .all(sinceMs, bucketWidthMs, targetId, sinceMs, nowMs, safeMax) as Record<string, unknown>[];
+      .all(safeMax, sinceMs, bucketWidthMs, targetId, sinceMs, nowMs, safeMax) as Record<string, unknown>[];
 
     return rows.map((row) => ({
       checkedAt: new Date(Number(row.avg_checked_at)),

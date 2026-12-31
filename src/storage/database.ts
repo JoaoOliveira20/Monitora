@@ -1,4 +1,4 @@
-import { mkdirSync } from "node:fs";
+import { chmodSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
@@ -26,7 +26,17 @@ function ensureParentDirectory(dbPath: string): void {
   }
   const parentDir = dirname(dbPath);
   if (parentDir && parentDir !== ".") {
-    mkdirSync(parentDir, { recursive: true });
+    mkdirSync(parentDir, { recursive: true, mode: 0o700 });
+  }
+}
+
+function restrictDatabaseFilePermissions(dbPath: string): void {
+  if (dbPath === ":memory:" || process.platform === "win32") {
+    return;
+  }
+  try {
+    chmodSync(dbPath, 0o600);
+  } catch {
   }
 }
 
@@ -45,6 +55,7 @@ export function openSqliteDatabase(dbPath: string): OpenedDatabase {
     db = new DatabaseSync(dbPath);
 
     if (dbPath !== ":memory:") {
+      restrictDatabaseFilePermissions(dbPath);
       db.exec("PRAGMA journal_mode = WAL");
       db.exec("PRAGMA synchronous = NORMAL");
     }

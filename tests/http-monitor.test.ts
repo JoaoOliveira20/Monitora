@@ -131,7 +131,13 @@ test("checkHttpTarget fails with a timeout error when the server is too slow", a
 });
 
 test("checkHttpTarget fails with a connection refused error when nothing is listening on the port", async () => {
-  const result = await checkHttpTarget(buildTarget({ url: "http://127.0.0.1:59999" }));
+  const { server, url } = await startServer((_req, res) => {
+    res.writeHead(200);
+    res.end("ok");
+  });
+  await closeServer(server);
+
+  const result = await checkHttpTarget(buildTarget({ url }));
 
   assert.equal(result.success, false);
   assert.equal(result.metadata.statusCode, undefined);

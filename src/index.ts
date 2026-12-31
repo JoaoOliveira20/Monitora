@@ -1,4 +1,6 @@
+import { realpathSync } from "node:fs";
 import { resolve } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 
 import type { Client } from "discord.js";
@@ -22,6 +24,7 @@ import { createDispatcher } from "./monitoring/dispatch.js";
 import { Scheduler } from "./monitoring/scheduler.js";
 import { isCheckExecutionError, StateStore } from "./monitoring/state-store.js";
 import { createDefaultNotificationChannels } from "./notifications/channels.js";
+import { redactSensitiveText } from "./notifications/types.js";
 import { openSqliteDatabase, type OpenedDatabase } from "./storage/database.js";
 import { DEFAULT_HISTORY_RETENTION_DAYS, PersistenceRepository } from "./storage/repository.js";
 import { HostMonitor } from "./system/host-metrics.js";
@@ -74,7 +77,7 @@ export function resolveHistoryRetentionDays(env: NodeJS.ProcessEnv): number {
 }
 
 function getErrorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
+  return redactSensitiveText(error instanceof Error ? error.message : String(error));
 }
 
 function runSafePersistenceWrite(context: string, operation: () => void): void {
@@ -156,7 +159,8 @@ export function processCheckResult(
   target: Target,
   result: CheckResult,
   now: Date = new Date(),
-  repository?: PersistenceRepository
+  repository?: PersistenceRepository,
+  isPaused?: (targetId: string) => boolean
 ): void {
   const transition = stateStore.recordCheckResult(target, result);
   const state = stateStore.getState(target.id);
@@ -170,9 +174,9 @@ export function processCheckResult(
       if (target.type === "ssl") {
         const sslMeta = result.metadata as SslCheckMetadata | undefined;
         if (sslMeta?.condition === "expired" || sslMeta?.condition === "invalid") {
-          repository.openIncident(target.id, state.firstFailureAt ?? result.checkedAt, result.error);
-        } else if (sslMeta?.condition === "valid") {
-          repository.resolveIncident(target.id, result.checkedAt, transition?.downtimeMs);
+          repository.openIncident(target.id, result.checkedAt, result.error);
+        } else if (sslMeta?.condition === "valid" || sslMeta?.condition === "expiring_soon") {
+          repository.resolveIncident(target.id, result.checkedAt);
         }
       } else if (target.type !== "log") {
         if (transition?.newStatus === "DOWN") {
@@ -223,7 +227,7 @@ export function processCheckResult(
     });
   }
 
-  void alertDelivery.retryDueDeliveries(targetsById).catch((error) => {
+  void alertDelivery.retryDueDeliveries(targetsById, isPaused).catch((error) => {
     console.error(`unexpected error retrying pending alerts: ${getErrorMessage(error)}`);
   });
 }
@@ -378,10 +382,12 @@ async function startMonitoring(
         repository.deletePendingDelivery(lockKey);
       });
     },
-    onDelivered: (dedupKey, targetId, event, deliveredAt) => {
+    onDelivered: (dedupKey, targetId, event, deliveredAt, isFirstChannelDelivery) => {
       runSafePersistenceWrite(`delivered_key:${dedupKey}`, () => {
         repository.saveDeliveredAlertKey(dedupKey, targetId, event.type, deliveredAt);
-        persistDeliveredSslMarker(repository, targetId, event, deliveredAt);
+        if (isFirstChannelDelivery) {
+          persistDeliveredSslMarker(repository, targetId, event, deliveredAt);
+        }
       });
     },
   });
@@ -393,33 +399,31 @@ async function startMonitoring(
   const initialPausedIds = repository.loadPausedTargetIds();
   const initialAllPaused = repository.loadGlobalPause();
 
+  const isTargetPaused = (targetId: string): boolean => scheduler.isTargetPaused(targetId);
+
   const scheduler = new Scheduler(
     activeTargets,
     checkTarget,
     {
       onResult: (target, result) =>
-        processCheckResult(stateStore, alertDelivery, getActiveUnpausedTargets(), target, result, new Date(), repository),
+        processCheckResult(
+          stateStore,
+          alertDelivery,
+          targetsById,
+          target,
+          result,
+          new Date(),
+          repository,
+          isTargetPaused
+        ),
       onCheckError: handleCheckError,
     },
     initialPausedIds,
     initialAllPaused
   );
 
-  const getActiveUnpausedTargets = (): Map<string, Target> => {
-    if (scheduler.isAllPaused()) {
-      return new Map();
-    }
-    const filtered = new Map<string, Target>();
-    for (const [id, target] of targetsById.entries()) {
-      if (!scheduler.isTargetPaused(id)) {
-        filtered.set(id, target);
-      }
-    }
-    return filtered;
-  };
-
   const controller: MonitoringController = {
-    getTargets: () => activeTargets,
+    getTargets: () => [...activeTargets],
     isAllPaused: () => scheduler.isAllPaused(),
     isTargetPaused: (targetId) => scheduler.isTargetPaused(targetId),
     pauseAll: (actorUserId) => {
@@ -429,11 +433,6 @@ async function startMonitoring(
         runSafePersistenceWrite("global_pause:true", () => {
           repository.saveGlobalPause(true, actorUserId, pausedAt);
         });
-        for (const target of activeTargets) {
-          runSafePersistenceWrite(`pause:${target.id}`, () => {
-            repository.savePausedTarget(target.id, true, pausedAt, actorUserId);
-          });
-        }
       }
       return changed;
     },
@@ -467,16 +466,27 @@ async function startMonitoring(
     },
   };
 
+  let discordClient: Client | undefined;
+  let httpServer: RunningHttpServer | undefined;
+
   const configReloader = new ConfigReloader({
     configPath,
     initialConfig,
     onReload: (nextConfig) => {
-      activeTargets = [...nextConfig.targets];
+      const nextTargets = [...nextConfig.targets];
+      scheduler.updateTargets(nextTargets);
+      activeTargets = nextTargets;
       targetsById.clear();
+      const activeIds = new Set<string>();
       for (const target of activeTargets) {
         targetsById.set(target.id, target);
+        activeIds.add(target.id);
       }
-      scheduler.updateTargets(activeTargets);
+      stateStore.pruneTargets(activeIds);
+      logMonitor.pruneTargets(activeIds);
+      hostMonitor.pruneTargets(activeIds);
+      alertDelivery.clearPermanentFailureCooldowns();
+      httpServer?.invalidateCache();
       const nextEnabledCount = activeTargets.filter((target) => target.enabled).length;
       console.log(`reloaded configuration: ${activeTargets.length} target(s), ${nextEnabledCount} enabled`);
     },
@@ -487,7 +497,7 @@ async function startMonitoring(
 
   const keepAliveHandle = keepProcessAlive();
   const retryTimer = setInterval(() => {
-    void alertDelivery.retryDueDeliveries(getActiveUnpausedTargets()).catch((error) => {
+    void alertDelivery.retryDueDeliveries(targetsById, isTargetPaused).catch((error) => {
       console.error(`unexpected error retrying pending alerts: ${getErrorMessage(error)}`);
     });
   }, RETRY_POLL_INTERVAL_MS);
@@ -497,30 +507,48 @@ async function startMonitoring(
     });
   }, PRUNE_INTERVAL_MS);
 
-  let discordClient: Client | undefined;
-  let httpServer: RunningHttpServer | undefined;
   let isShuttingDown = false;
 
-  const shutdown = async (signal: NodeJS.Signals): Promise<void> => {
+  const shutdown = async (reason: string, exitCode: number = 0): Promise<void> => {
     if (isShuttingDown) {
       return;
     }
     isShuttingDown = true;
-    console.log(`received ${signal}, shutting down`);
+    console.log(`received ${reason}, shutting down`);
+
+    const watchdog = setTimeout(() => {
+      openedDb.close();
+      process.exit(exitCode);
+    }, 13_000);
+    watchdog.unref();
+
     configReloader.stop();
     clearInterval(pruneTimer);
     clearInterval(retryTimer);
     clearInterval(keepAliveHandle);
-    await scheduler.stop();
-    await alertDelivery.stop();
-    await httpServer?.close();
-    await discordClient?.destroy();
+    await scheduler.stop(5_000);
+    await alertDelivery.stop(4_000);
+    await httpServer?.close(2_000);
+    if (discordClient) {
+      const destroyTimeout = new AbortController();
+      const destroyPromise = discordClient.destroy().catch(() => {}).finally(() => destroyTimeout.abort());
+      const waitLimit = delay(2_000, undefined, { signal: destroyTimeout.signal }).catch(() => {});
+      await Promise.race([destroyPromise, waitLimit]);
+    }
+    clearTimeout(watchdog);
     openedDb.close();
-    process.exit(0);
+    process.exit(exitCode);
   };
 
-  process.on("SIGTERM", () => void shutdown("SIGTERM"));
-  process.on("SIGINT", () => void shutdown("SIGINT"));
+  process.on("SIGTERM", () => void shutdown("SIGTERM", 0));
+  process.on("SIGINT", () => void shutdown("SIGINT", 0));
+  process.on("unhandledRejection", (reason) => {
+    console.error(`unhandled promise rejection: ${getErrorMessage(reason)}`);
+  });
+  process.on("uncaughtException", (error) => {
+    console.error(`uncaught exception: ${getErrorMessage(error)}`);
+    void shutdown("uncaughtException", 1);
+  });
   if (process.platform !== "win32") {
     process.on("SIGHUP", () => {
       configReloader.reloadNow();
@@ -534,7 +562,7 @@ async function startMonitoring(
         host: httpConfig.host,
         trustProxy: httpConfig.trustProxy,
         monitorName,
-        getTargets: () => activeTargets,
+        getTargets: () => [...activeTargets],
         stateStore,
         repository,
       });
@@ -555,13 +583,13 @@ async function startMonitoring(
   } catch (error) {
     console.error(`configuration file watcher unavailable, hot-reload via fs.watch disabled: ${getErrorMessage(error)}`);
   }
-  void alertDelivery.retryDueDeliveries(getActiveUnpausedTargets()).catch((error) => {
+  void alertDelivery.retryDueDeliveries(targetsById, isTargetPaused).catch((error) => {
     console.error(`unexpected error retrying restored pending alerts: ${getErrorMessage(error)}`);
   });
 
   discordClient = await maybeStartDiscordBot(
     monitorName,
-    () => activeTargets,
+    () => [...activeTargets],
     stateStore,
     controller,
     () => ({
@@ -596,8 +624,19 @@ async function main(): Promise<void> {
   await startMonitoring(monitorName, config, configPath, openedDb, retentionDays, httpConfig);
 }
 
-const isMainModule = process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href;
+function resolveEntryHref(entryPath: string): string {
+  try {
+    return pathToFileURL(realpathSync(entryPath)).href;
+  } catch {
+    return pathToFileURL(entryPath).href;
+  }
+}
+
+const isMainModule = process.argv[1] !== undefined && import.meta.url === resolveEntryHref(process.argv[1]);
 
 if (isMainModule) {
-  void main();
+  void main().catch((error) => {
+    console.error(`fatal startup error: ${getErrorMessage(error)}`);
+    process.exit(1);
+  });
 }

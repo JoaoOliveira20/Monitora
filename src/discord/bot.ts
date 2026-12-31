@@ -75,6 +75,14 @@ async function handleBotInteraction(interaction: Interaction, options: DiscordBo
 
   try {
     if (interaction.commandName === "status") {
+      if (!interaction.inGuild() || (options.guildId && interaction.guildId !== options.guildId)) {
+        await interaction.reply({
+          content: "This command can only be used inside the authorized server.",
+          ephemeral: true,
+          allowedMentions: { parse: [] },
+        });
+        return;
+      }
       const targets = options.getTargets ? options.getTargets() : (options.targets ?? []);
       const response = buildStatusResponse(
         options.monitorName,
@@ -158,7 +166,12 @@ export async function startDiscordBot(options: DiscordBotOptions): Promise<Clien
   client.on("interactionCreate", (interaction) => void handleBotInteraction(interaction, options));
   logConnectedGuilds(client, options.guildId !== undefined);
 
-  await client.login(options.token);
+  try {
+    await client.login(options.token);
+  } catch (error) {
+    await client.destroy().catch(() => {});
+    throw error;
+  }
 
   return client;
 }

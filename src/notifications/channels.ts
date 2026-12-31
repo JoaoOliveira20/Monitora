@@ -1,7 +1,8 @@
 import type { Target } from "../config/schema.js";
-import { sendAlertToDiscord, type NotifierResult } from "../discord/notifier.js";
+import { sendAlertToDiscord } from "../discord/notifier.js";
 import type { AlertEvent } from "../types/index.js";
 import { sendAlertToTelegram } from "./telegram.js";
+import type { NotifierResult } from "./types.js";
 
 export interface NotificationChannel {
   readonly name: string;
