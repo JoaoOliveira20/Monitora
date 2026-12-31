@@ -1,25 +1,20 @@
 import type { Target } from "../config/schema.js";
-import type { AlertEvent, CheckResult, HostCheckMetadata, LogCheckMetadata, MonitorState, StateTransition } from "../types/index.js";
+import type {
+  AlertEvent,
+  CheckResult,
+  HostCheckMetadata,
+  LogCheckMetadata,
+  MonitorState,
+  PendingLogSummary,
+  SslCheckMetadata,
+  StateTransition,
+} from "../types/index.js";
+import { formatDuration } from "../utils/format.js";
+import { isCheckExecutionError, mergeLogPatternCounts } from "./state-store.js";
 
-export function formatDuration(durationMs: number): string {
-  const totalSeconds = Math.max(0, Math.floor(durationMs / 1000));
-  const hours = Math.floor(totalSeconds / 3600);
-  const minutes = Math.floor((totalSeconds % 3600) / 60);
-  const seconds = totalSeconds % 60;
+export { formatDuration };
 
-  const parts: string[] = [];
-  if (hours > 0) {
-    parts.push(`${hours}h`);
-  }
-  if (hours > 0 || minutes > 0) {
-    parts.push(`${minutes}m`);
-  }
-  parts.push(`${seconds}s`);
-
-  return parts.join(" ");
-}
-
-function isCooldownElapsed(lastAlertAt: Date | undefined, cooldownSeconds: number, now: Date): boolean {
+export function isCooldownElapsed(lastAlertAt: Date | undefined, cooldownSeconds: number, now: Date): boolean {
   if (!lastAlertAt) {
     return true;
   }
@@ -57,7 +52,83 @@ function buildRecoveredEvent(target: Target, transition: StateTransition, now: D
   };
 }
 
-function buildLogMatchEvent(target: Target, metadata: LogCheckMetadata, now: Date): AlertEvent {
+function buildCheckErrorEvent(target: Target, state: MonitorState, result: CheckResult, now: Date): AlertEvent {
+  const errorText = result.error ?? state.checkError ?? "monitoring check failed";
+
+  return {
+    type: "CHECK_ERROR",
+    targetId: target.id,
+    targetName: target.name,
+    occurredAt: now,
+    message: `${target.name} monitoring check failed: ${errorText}`,
+    metadata: {
+      error: errorText,
+      since: state.checkErrorSince ?? result.checkedAt,
+    },
+  };
+}
+
+function buildCheckRecoveredEvent(target: Target, state: MonitorState, now: Date): AlertEvent {
+  const durationSuffix =
+    state.checkErrorRecoveredDurationMs !== undefined
+      ? ` after ${formatDuration(state.checkErrorRecoveredDurationMs)}`
+      : "";
+
+  return {
+    type: "CHECK_RECOVERED",
+    targetId: target.id,
+    targetName: target.name,
+    occurredAt: now,
+    message: `${target.name} monitoring check recovered${durationSuffix}`,
+    metadata: {
+      durationMs: state.checkErrorRecoveredDurationMs,
+    },
+  };
+}
+
+function formatPatternCounts(patternCounts: Record<string, number>): string {
+  return Object.entries(patternCounts)
+    .map(([pattern, count]) => `"${pattern}" (${count})`)
+    .join(", ");
+}
+
+function mergeLogSummaryMetadata(
+  pending: PendingLogSummary,
+  current: LogCheckMetadata | undefined,
+  currentTime: Date
+): LogCheckMetadata {
+  const patternCounts =
+    current && current.matchCount > 0 ? mergeLogPatternCounts(pending.patternCounts, current) : { ...pending.patternCounts };
+  const totalMatches = pending.totalMatches + (current && current.matchCount > 0 ? current.matchCount : 0);
+  const suppressedUntil = current && current.matchCount > 0 ? currentTime : pending.lastMatchedAt;
+  const topPattern = Object.entries(patternCounts).sort((a, b) => b[1] - a[1])[0]?.[0];
+
+  return {
+    matchedPattern: topPattern ?? current?.matchedPattern,
+    matchedLine: pending.sampleLine ?? current?.matchedLine,
+    matchCount: totalMatches,
+    patternCounts,
+    isCooldownSummary: true,
+    suppressedSince: pending.firstMatchedAt,
+    suppressedUntil,
+  };
+}
+
+export function buildLogMatchEvent(target: Target, metadata: LogCheckMetadata, now: Date): AlertEvent {
+  if (metadata.isCooldownSummary) {
+    const breakdown = metadata.patternCounts ? ` (${formatPatternCounts(metadata.patternCounts)})` : "";
+    const lineSuffix = metadata.matchedLine ? `: ${metadata.matchedLine}` : "";
+
+    return {
+      type: "LOG_MATCH",
+      targetId: target.id,
+      targetName: target.name,
+      occurredAt: now,
+      message: `${target.name} accumulated ${metadata.matchCount} log match(es) during cooldown${breakdown}${lineSuffix}`,
+      metadata,
+    };
+  }
+
   const patternSuffix = metadata.matchedPattern ? ` (pattern "${metadata.matchedPattern}")` : "";
   const lineSuffix = metadata.matchedLine ? `: ${metadata.matchedLine}` : "";
 
@@ -71,13 +142,64 @@ function buildLogMatchEvent(target: Target, metadata: LogCheckMetadata, now: Dat
   };
 }
 
-function evaluateLogAlert(target: Target, state: MonitorState, result: CheckResult<LogCheckMetadata>, now: Date): AlertEvent | undefined {
-  if (result.success) {
+export function buildCooldownLogSummaryEvent(target: Target, summary: PendingLogSummary, now: Date): AlertEvent {
+  const metadata = mergeLogSummaryMetadata(summary, undefined, now);
+  return buildLogMatchEvent(target, metadata, now);
+}
+
+export function shouldDeferLogMatch(
+  target: Target,
+  state: MonitorState,
+  hasActiveOrPendingLogDelivery: boolean,
+  now: Date
+): boolean {
+  if (hasActiveOrPendingLogDelivery) {
+    return true;
+  }
+  return !isCooldownElapsed(state.lastAlertAt, target.cooldownSeconds, now);
+}
+
+function evaluateCheckErrorAlert(
+  target: Target,
+  state: MonitorState,
+  result: CheckResult,
+  now: Date
+): AlertEvent | undefined {
+  if (!state.checkErrorAlerted) {
+    return buildCheckErrorEvent(target, state, result, now);
+  }
+
+  if (isCooldownElapsed(state.lastCheckErrorAlertAt, target.cooldownSeconds, now)) {
+    return buildCheckErrorEvent(target, state, result, now);
+  }
+
+  return undefined;
+}
+
+function evaluateLogAlert(
+  target: Target,
+  state: MonitorState,
+  result: CheckResult<LogCheckMetadata>,
+  now: Date
+): AlertEvent | undefined {
+  const hasCurrentMatch = !result.success && result.metadata.matchCount > 0;
+  const hasPendingSummary = state.pendingLogSummary !== undefined && state.pendingLogSummary.totalMatches > 0;
+
+  if (!hasCurrentMatch && !hasPendingSummary) {
     return undefined;
   }
 
   if (!isCooldownElapsed(state.lastAlertAt, target.cooldownSeconds, now)) {
     return undefined;
+  }
+
+  if (hasPendingSummary && state.pendingLogSummary) {
+    const mergedMetadata = mergeLogSummaryMetadata(
+      state.pendingLogSummary,
+      hasCurrentMatch ? result.metadata : undefined,
+      result.checkedAt
+    );
+    return buildLogMatchEvent(target, mergedMetadata, now);
   }
 
   return buildLogMatchEvent(target, result.metadata, now);
@@ -120,11 +242,142 @@ function evaluateHostAlert(
     return buildRecoveredEvent(target, transition, now);
   }
 
-  if (!transition && state.status === "DOWN" && isCooldownElapsed(state.lastAlertAt, target.cooldownSeconds, now)) {
+  if (
+    !transition &&
+    !result.success &&
+    state.status === "DOWN" &&
+    isCooldownElapsed(state.lastAlertAt, target.cooldownSeconds, now)
+  ) {
     return buildHostThresholdEvent(target, result.metadata, now);
   }
 
   return undefined;
+}
+
+const SSL_DAILY_ALERT_INTERVAL_MS = 24 * 60 * 60 * 1000;
+
+function buildSslAlertEvent(target: Target, metadata: SslCheckMetadata, result: CheckResult, now: Date): AlertEvent {
+  const detail = result.error ?? `SSL certificate condition: ${metadata.condition}`;
+  return {
+    type: "SSL_ALERT",
+    targetId: target.id,
+    targetName: target.name,
+    occurredAt: now,
+    message: `${target.name}: ${detail}`,
+    metadata,
+  };
+}
+
+function buildSslRecoveredEvent(
+  target: Target,
+  state: MonitorState,
+  metadata: SslCheckMetadata,
+  now: Date
+): AlertEvent {
+  const expirySuffix =
+    metadata.daysRemaining !== undefined
+      ? ` (valid for ${metadata.daysRemaining} day(s))`
+      : metadata.validTo
+        ? ` (valid until ${metadata.validTo.slice(0, 10)})`
+        : "";
+
+  return {
+    type: "SSL_RECOVERED",
+    targetId: target.id,
+    targetName: target.name,
+    occurredAt: now,
+    message: `${target.name} SSL certificate is valid again${expirySuffix}`,
+    metadata: {
+      validTo: metadata.validTo,
+      daysRemaining: metadata.daysRemaining,
+      previousCondition: state.activeSslCondition,
+    },
+  };
+}
+
+function evaluateSslAlert(
+  target: Target,
+  state: MonitorState,
+  result: CheckResult<SslCheckMetadata>,
+  now: Date
+): AlertEvent | undefined {
+  const condition = result.metadata.condition;
+
+  if (condition === "valid") {
+    if (state.activeSslCondition && state.activeSslCondition !== "valid") {
+      return buildSslRecoveredEvent(target, state, result.metadata, now);
+    }
+    return undefined;
+  }
+
+  if (condition === "check_error") {
+    return undefined;
+  }
+
+  const lastSentAt = state.sslAlertSentAtByCondition?.[condition];
+  if (lastSentAt && now.getTime() - lastSentAt.getTime() < SSL_DAILY_ALERT_INTERVAL_MS) {
+    return undefined;
+  }
+
+  return buildSslAlertEvent(target, result.metadata, result, now);
+}
+
+export function evaluateAlerts(
+  target: Target,
+  state: MonitorState,
+  transition: StateTransition | undefined,
+  result: CheckResult,
+  now: Date
+): AlertEvent[] {
+  if (isCheckExecutionError(target, result)) {
+    const checkErrorEvent = evaluateCheckErrorAlert(target, state, result, now);
+    return checkErrorEvent ? [checkErrorEvent] : [];
+  }
+
+  const events: AlertEvent[] = [];
+
+  if (state.checkErrorRecoveryPending) {
+    events.push(buildCheckRecoveredEvent(target, state, now));
+  }
+
+  if (target.type === "log") {
+    const logEvent = evaluateLogAlert(target, state, result as CheckResult<LogCheckMetadata>, now);
+    if (logEvent) {
+      events.push(logEvent);
+    }
+    return events;
+  }
+
+  if (target.type === "host") {
+    const hostEvent = evaluateHostAlert(target, state, transition, result as CheckResult<HostCheckMetadata>, now);
+    if (hostEvent) {
+      events.push(hostEvent);
+    }
+    return events;
+  }
+
+  if (target.type === "ssl") {
+    const sslEvent = evaluateSslAlert(target, state, result as CheckResult<SslCheckMetadata>, now);
+    if (sslEvent) {
+      events.push(sslEvent);
+    }
+    return events;
+  }
+
+  if (transition?.newStatus === "DOWN") {
+    events.push(buildDownEvent(target, state, now));
+  } else if (transition?.previousStatus === "DOWN" && transition.newStatus === "UP") {
+    events.push(buildRecoveredEvent(target, transition, now));
+  } else if (
+    !transition &&
+    !result.success &&
+    state.status === "DOWN" &&
+    isCooldownElapsed(state.lastAlertAt, target.cooldownSeconds, now)
+  ) {
+    events.push(buildDownEvent(target, state, now));
+  }
+
+  return events;
 }
 
 export function evaluateAlert(
@@ -134,25 +387,5 @@ export function evaluateAlert(
   result: CheckResult,
   now: Date
 ): AlertEvent | undefined {
-  if (target.type === "log") {
-    return evaluateLogAlert(target, state, result as CheckResult<LogCheckMetadata>, now);
-  }
-
-  if (target.type === "host") {
-    return evaluateHostAlert(target, state, transition, result as CheckResult<HostCheckMetadata>, now);
-  }
-
-  if (transition?.newStatus === "DOWN") {
-    return buildDownEvent(target, state, now);
-  }
-
-  if (transition?.previousStatus === "DOWN" && transition.newStatus === "UP") {
-    return buildRecoveredEvent(target, transition, now);
-  }
-
-  if (!transition && state.status === "DOWN" && isCooldownElapsed(state.lastAlertAt, target.cooldownSeconds, now)) {
-    return buildDownEvent(target, state, now);
-  }
-
-  return undefined;
+  return evaluateAlerts(target, state, transition, result, now)[0];
 }

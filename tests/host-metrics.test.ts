@@ -184,10 +184,14 @@ test("HostMonitor respects a custom diskMountpoint", async () => {
 });
 
 test("HostMonitor reports a connection refused failure without throwing", async () => {
+  const { server, url } = await startServer((_req, res) => res.end());
+  await closeServer(server);
+
   const monitor = new HostMonitor();
-  const result = await monitor.checkTarget(buildTarget({ metricsUrl: "http://127.0.0.1:59998/metrics" }));
+  const result = await monitor.checkTarget(buildTarget({ metricsUrl: url }));
 
   assert.equal(result.success, false);
+  assert.equal(result.isCheckError, true);
   assert.match(result.error ?? "", /connection refused/);
 });
 
@@ -202,6 +206,7 @@ test("HostMonitor reports a clear failure on a non-OK HTTP status from the metri
     const result = await monitor.checkTarget(buildTarget({ metricsUrl: url }));
 
     assert.equal(result.success, false);
+    assert.equal(result.isCheckError, true);
     assert.match(result.error ?? "", /500/);
   } finally {
     await closeServer(server);

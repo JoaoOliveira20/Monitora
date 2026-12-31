@@ -5,7 +5,7 @@ export class ConfigValidationError extends Error {
   }
 }
 
-export type TargetType = "http" | "log" | "host";
+export type TargetType = "http" | "log" | "host" | "ssl";
 
 export interface TargetDefaults {
   intervalSeconds: number;
@@ -19,13 +19,16 @@ interface TargetCommon {
   id: string;
   name: string;
   enabled: boolean;
+  public?: boolean;
   intervalSeconds: number;
   timeoutMs: number;
   failureThreshold: number;
   recoveryThreshold: number;
   cooldownSeconds: number;
   discordChannelId?: string;
-  discordWebhookEnv: string;
+  discordWebhookEnv?: string;
+  telegramBotTokenEnv?: string;
+  telegramChatIdEnv?: string;
 }
 
 export interface HttpTarget extends TargetCommon {
@@ -50,7 +53,14 @@ export interface HostTarget extends TargetCommon {
   diskThresholdPercent?: number;
 }
 
-export type Target = HttpTarget | LogTarget | HostTarget;
+export interface SslTarget extends TargetCommon {
+  type: "ssl";
+  url?: string;
+  urlEnv?: string;
+  warnDaysBeforeExpiry: number;
+}
+
+export type Target = HttpTarget | LogTarget | HostTarget | SslTarget;
 
 export interface MonitoraConfig {
   version: number;
@@ -110,43 +120,115 @@ function optionalPercentage(value: unknown, context: string): number | undefined
   if (value === undefined) {
     return undefined;
   }
-  if (typeof value !== "number" || value <= 0 || value > 100) {
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0 || value > 100) {
     throw new ConfigValidationError(`${context} must be a number greater than 0 and less than or equal to 100`);
   }
   return value;
 }
 
 function requireUrlString(value: string, context: string): string {
+  let parsed: URL;
   try {
-    new URL(value);
+    parsed = new URL(value);
   } catch {
     throw new ConfigValidationError(`${context} must be a valid URL`);
   }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new ConfigValidationError(`${context} must use http:// or https:// protocol`);
+  }
   return value;
+}
+
+const MAX_INTERVAL_SECONDS = 86_400;
+const MAX_TIMEOUT_MS = 60_000;
+const MAX_COOLDOWN_SECONDS = 604_800;
+const ALLOWED_HTTP_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
+
+function requireBoundedPositiveInteger(value: unknown, max: number, context: string): number {
+  const parsed = requirePositiveInteger(value, context);
+  if (parsed > max) {
+    throw new ConfigValidationError(`${context} must be less than or equal to ${max}`);
+  }
+  return parsed;
+}
+
+function resolveBoundedPositiveIntegerWithDefault(
+  value: unknown,
+  fallback: number,
+  max: number,
+  context: string
+): number {
+  if (value === undefined) {
+    return fallback;
+  }
+  return requireBoundedPositiveInteger(value, max, context);
 }
 
 function parseTargetDefaults(raw: unknown): TargetDefaults {
   const record = asRecord(raw, "defaults");
   return {
-    intervalSeconds: requirePositiveInteger(record.intervalSeconds, "defaults.intervalSeconds"),
-    timeoutMs: requirePositiveInteger(record.timeoutMs, "defaults.timeoutMs"),
+    intervalSeconds: requireBoundedPositiveInteger(
+      record.intervalSeconds,
+      MAX_INTERVAL_SECONDS,
+      "defaults.intervalSeconds"
+    ),
+    timeoutMs: requireBoundedPositiveInteger(record.timeoutMs, MAX_TIMEOUT_MS, "defaults.timeoutMs"),
     failureThreshold: requirePositiveInteger(record.failureThreshold, "defaults.failureThreshold"),
     recoveryThreshold: requirePositiveInteger(record.recoveryThreshold, "defaults.recoveryThreshold"),
-    cooldownSeconds: requirePositiveInteger(record.cooldownSeconds, "defaults.cooldownSeconds"),
+    cooldownSeconds: requireBoundedPositiveInteger(
+      record.cooldownSeconds,
+      MAX_COOLDOWN_SECONDS,
+      "defaults.cooldownSeconds"
+    ),
   };
 }
 
-function parseTargetCommon(record: JsonRecord, defaults: TargetDefaults, context: string): TargetCommon {
+function optionalBoolean(value: unknown, fallback: boolean, context: string): boolean {
+  if (value === undefined) {
+    return fallback;
+  }
+  return requireBoolean(value, context);
+}
+
+function parseTargetCommon(
+  record: JsonRecord,
+  defaults: TargetDefaults,
+  defaultPublic: boolean,
+  context: string
+): TargetCommon {
+  const discordWebhookEnv = optionalString(record.discordWebhookEnv, `${context}.discordWebhookEnv`);
+  const telegramBotTokenEnv = optionalString(record.telegramBotTokenEnv, `${context}.telegramBotTokenEnv`);
+  const telegramChatIdEnv = optionalString(record.telegramChatIdEnv, `${context}.telegramChatIdEnv`);
+
+  if ((telegramBotTokenEnv && !telegramChatIdEnv) || (!telegramBotTokenEnv && telegramChatIdEnv)) {
+    throw new ConfigValidationError(
+      `${context} must define both "telegramBotTokenEnv" and "telegramChatIdEnv" when configuring Telegram`
+    );
+  }
+
+  if (!discordWebhookEnv && !telegramBotTokenEnv) {
+    throw new ConfigValidationError(
+      `${context} must define at least one notification channel ("discordWebhookEnv" or Telegram credentials)`
+    );
+  }
+
   return {
     id: requireString(record.id, `${context}.id`),
     name: requireString(record.name, `${context}.name`),
     enabled: requireBoolean(record.enabled, `${context}.enabled`),
-    intervalSeconds: resolvePositiveIntegerWithDefault(
+    public: optionalBoolean(record.public, defaultPublic, `${context}.public`),
+    intervalSeconds: resolveBoundedPositiveIntegerWithDefault(
       record.intervalSeconds,
       defaults.intervalSeconds,
+      MAX_INTERVAL_SECONDS,
       `${context}.intervalSeconds`
     ),
-    timeoutMs: resolvePositiveIntegerWithDefault(record.timeoutMs, defaults.timeoutMs, `${context}.timeoutMs`),
+    timeoutMs: resolveBoundedPositiveIntegerWithDefault(
+      record.timeoutMs,
+      defaults.timeoutMs,
+      MAX_TIMEOUT_MS,
+      `${context}.timeoutMs`
+    ),
     failureThreshold: resolvePositiveIntegerWithDefault(
       record.failureThreshold,
       defaults.failureThreshold,
@@ -157,13 +239,16 @@ function parseTargetCommon(record: JsonRecord, defaults: TargetDefaults, context
       defaults.recoveryThreshold,
       `${context}.recoveryThreshold`
     ),
-    cooldownSeconds: resolvePositiveIntegerWithDefault(
+    cooldownSeconds: resolveBoundedPositiveIntegerWithDefault(
       record.cooldownSeconds,
       defaults.cooldownSeconds,
+      MAX_COOLDOWN_SECONDS,
       `${context}.cooldownSeconds`
     ),
     discordChannelId: optionalString(record.discordChannelId, `${context}.discordChannelId`),
-    discordWebhookEnv: requireString(record.discordWebhookEnv, `${context}.discordWebhookEnv`),
+    discordWebhookEnv,
+    telegramBotTokenEnv,
+    telegramChatIdEnv,
   };
 }
 
@@ -181,9 +266,12 @@ function parseHttpTarget(record: JsonRecord, common: TargetCommon, context: stri
     requireUrlString(url, `${context}.url`);
   }
 
-  const method = optionalString(record.method, `${context}.method`) ?? "GET";
+  const rawMethod = (optionalString(record.method, `${context}.method`) ?? "GET").toUpperCase();
+  if (!ALLOWED_HTTP_METHODS.has(rawMethod)) {
+    throw new ConfigValidationError(`${context}.method must be one of "GET", "HEAD", "OPTIONS"`);
+  }
 
-  return { ...common, type: "http", url, urlEnv, method };
+  return { ...common, type: "http", url, urlEnv, method: rawMethod };
 }
 
 function parseLogTarget(record: JsonRecord, common: TargetCommon, context: string): LogTarget {
@@ -230,11 +318,51 @@ function parseHostTarget(record: JsonRecord, common: TargetCommon, context: stri
   };
 }
 
+function requireHttpsUrlString(value: string, context: string): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(value);
+  } catch {
+    throw new ConfigValidationError(`${context} must be a valid URL`);
+  }
+  if (parsed.protocol !== "https:") {
+    throw new ConfigValidationError(`${context} must use the https:// protocol`);
+  }
+  return value;
+}
+
+function parseSslTarget(record: JsonRecord, common: TargetCommon, context: string): SslTarget {
+  const url = optionalString(record.url, `${context}.url`);
+  const urlEnv = optionalString(record.urlEnv, `${context}.urlEnv`);
+
+  if (!url && !urlEnv) {
+    throw new ConfigValidationError(`${context} must define either "url" or "urlEnv"`);
+  }
+  if (url && urlEnv) {
+    throw new ConfigValidationError(`${context} must not define both "url" and "urlEnv"`);
+  }
+  if (url) {
+    requireHttpsUrlString(url, `${context}.url`);
+  }
+
+  const warnDaysBeforeExpiry = resolvePositiveIntegerWithDefault(
+    record.warnDaysBeforeExpiry,
+    14,
+    `${context}.warnDaysBeforeExpiry`
+  );
+  if (warnDaysBeforeExpiry > 365) {
+    throw new ConfigValidationError(`${context}.warnDaysBeforeExpiry must be less than or equal to 365`);
+  }
+
+  return { ...common, type: "ssl", url, urlEnv, warnDaysBeforeExpiry };
+}
+
 function parseTarget(raw: unknown, defaults: TargetDefaults, index: number): Target {
   const context = `targets[${index}]`;
   const record = asRecord(raw, context);
   const type = requireString(record.type, `${context}.type`);
-  const common = parseTargetCommon(record, defaults, context);
+  const defaultPublic = (type === "http" || type === "ssl") && record.urlEnv === undefined;
+  const common = parseTargetCommon(record, defaults, defaultPublic, context);
 
   switch (type) {
     case "http":
@@ -243,8 +371,10 @@ function parseTarget(raw: unknown, defaults: TargetDefaults, index: number): Tar
       return parseLogTarget(record, common, context);
     case "host":
       return parseHostTarget(record, common, context);
+    case "ssl":
+      return parseSslTarget(record, common, context);
     default:
-      throw new ConfigValidationError(`${context}.type must be one of "http", "log", "host", got "${type}"`);
+      throw new ConfigValidationError(`${context}.type must be one of "http", "log", "host", "ssl", got "${type}"`);
   }
 }
 
@@ -261,6 +391,9 @@ function assertUniqueTargetIds(targets: Target[]): void {
 export function parseMonitoraConfig(raw: unknown): MonitoraConfig {
   const record = asRecord(raw, "config");
   const version = requirePositiveInteger(record.version, "config.version");
+  if (version !== 1) {
+    throw new ConfigValidationError(`config.version must be 1, got ${version}`);
+  }
   const defaults = parseTargetDefaults(record.defaults);
 
   if (!Array.isArray(record.targets)) {

@@ -1,15 +1,35 @@
 import { Colors, EmbedBuilder, WebhookClient } from "discord.js";
 
 import type { Target } from "../config/schema.js";
-import { formatDuration } from "../monitoring/alert-policy.js";
+import type { NotifierResult } from "../notifications/types.js";
 import type { AlertEvent } from "../types/index.js";
+import { formatDuration } from "../utils/format.js";
 
-export interface NotifierResult {
-  success: boolean;
-  error?: string;
+export type { NotifierResult } from "../notifications/types.js";
+
+const MAX_EMBED_FIELD_LENGTH = 1024;
+const MAX_RETRY_AFTER_MS = 60_000;
+const PERMANENT_HTTP_STATUSES = new Set([400, 401, 403, 404, 405, 422]);
+
+function truncateField(value: string): string {
+  if (value.length <= MAX_EMBED_FIELD_LENGTH) {
+    return value;
+  }
+  return `${value.slice(0, MAX_EMBED_FIELD_LENGTH - 1)}…`;
+}
+
+function formatCodeBlockField(value: string): string {
+  const neutralized = value.replace(/```/g, "``\u200b`");
+  const maxInnerLength = MAX_EMBED_FIELD_LENGTH - 12;
+  const trimmed =
+    neutralized.length <= maxInnerLength ? neutralized : `${neutralized.slice(0, maxInnerLength - 1)}…`;
+  return `\`\`\`text\n${trimmed}\n\`\`\``;
 }
 
 function resolveWebhookUrl(target: Target): string {
+  if (!target.discordWebhookEnv) {
+    throw new Error(`target "${target.id}" does not configure a Discord webhook`);
+  }
   const value = process.env[target.discordWebhookEnv];
   if (!value) {
     throw new Error(
@@ -31,13 +51,13 @@ function buildDownEmbed(event: Extract<AlertEvent, { type: "DOWN" }>): EmbedBuil
     .setTitle("🔴 Service DOWN")
     .setColor(Colors.Red)
     .addFields(
-      { name: "Service", value: event.targetName, inline: true },
+      { name: "Service", value: truncateField(event.targetName), inline: true },
       { name: "Failures", value: String(event.metadata.consecutiveFailures), inline: true },
       { name: "Detected at", value: formatTime(event.occurredAt), inline: true }
     );
 
   if (event.metadata.lastError) {
-    embed.addFields({ name: "Error", value: event.metadata.lastError });
+    embed.addFields({ name: "Error", value: truncateField(event.metadata.lastError) });
   }
 
   return embed;
@@ -48,7 +68,7 @@ function buildRecoveredEmbed(event: Extract<AlertEvent, { type: "RECOVERED" }>):
     .setTitle("🟢 Service RECOVERED")
     .setColor(Colors.Green)
     .addFields(
-      { name: "Service", value: event.targetName, inline: true },
+      { name: "Service", value: truncateField(event.targetName), inline: true },
       {
         name: "Downtime",
         value: event.metadata.downtimeMs !== undefined ? formatDuration(event.metadata.downtimeMs) : "unknown",
@@ -59,21 +79,30 @@ function buildRecoveredEmbed(event: Extract<AlertEvent, { type: "RECOVERED" }>):
 }
 
 function buildLogMatchEmbed(event: Extract<AlertEvent, { type: "LOG_MATCH" }>): EmbedBuilder {
+  const title = event.metadata.isCooldownSummary ? "🟠 Log Pattern Summary (Cooldown)" : "🟠 Log Pattern Matched";
   const embed = new EmbedBuilder()
-    .setTitle("🟠 Log Pattern Matched")
+    .setTitle(title)
     .setColor(Colors.Orange)
     .addFields(
-      { name: "Service", value: event.targetName, inline: true },
+      { name: "Service", value: truncateField(event.targetName), inline: true },
       { name: "Matches", value: String(event.metadata.matchCount), inline: true },
       { name: "Detected at", value: formatTime(event.occurredAt), inline: true }
     );
 
-  if (event.metadata.matchedPattern) {
-    embed.addFields({ name: "Pattern", value: event.metadata.matchedPattern, inline: true });
+  if (event.metadata.isCooldownSummary && event.metadata.patternCounts) {
+    const summaryText = Object.entries(event.metadata.patternCounts)
+      .map(([pattern, count]) => `${pattern}: ${count}`)
+      .join(", ");
+    if (summaryText.length > 0) {
+      embed.addFields({ name: "Patterns", value: truncateField(summaryText) });
+    }
+  } else if (event.metadata.matchedPattern) {
+    embed.addFields({ name: "Pattern", value: truncateField(event.metadata.matchedPattern), inline: true });
   }
 
   if (event.metadata.matchedLine) {
-    embed.addFields({ name: "Line", value: event.metadata.matchedLine });
+    const label = event.metadata.isCooldownSummary ? "Sample line" : "Line";
+    embed.addFields({ name: label, value: formatCodeBlockField(event.metadata.matchedLine) });
   }
 
   return embed;
@@ -88,12 +117,88 @@ function buildHostThresholdEmbed(event: Extract<AlertEvent, { type: "HOST_THRESH
     .setTitle("🟠 Host threshold exceeded")
     .setColor(Colors.Orange)
     .addFields(
-      { name: "Service", value: event.targetName, inline: true },
+      { name: "Service", value: truncateField(event.targetName), inline: true },
       { name: "CPU", value: formatPercent(event.metadata.cpuPercent), inline: true },
       { name: "Memory", value: formatPercent(event.metadata.memoryPercent), inline: true },
       { name: "Disk", value: formatPercent(event.metadata.diskPercent), inline: true },
       { name: "Detected at", value: formatTime(event.occurredAt), inline: true }
     );
+}
+
+function buildCheckErrorEmbed(event: Extract<AlertEvent, { type: "CHECK_ERROR" }>): EmbedBuilder {
+  return new EmbedBuilder()
+    .setTitle("⚠️ Monitoring Check Failed")
+    .setColor(Colors.Yellow)
+    .addFields(
+      { name: "Service", value: truncateField(event.targetName), inline: true },
+      { name: "Detected at", value: formatTime(event.occurredAt), inline: true },
+      { name: "Error", value: truncateField(event.metadata.error) }
+    );
+}
+
+function buildCheckRecoveredEmbed(event: Extract<AlertEvent, { type: "CHECK_RECOVERED" }>): EmbedBuilder {
+  return new EmbedBuilder()
+    .setTitle("🟢 Monitoring Check Recovered")
+    .setColor(Colors.Green)
+    .addFields(
+      { name: "Service", value: truncateField(event.targetName), inline: true },
+      {
+        name: "Duration",
+        value: event.metadata.durationMs !== undefined ? formatDuration(event.metadata.durationMs) : "unknown",
+        inline: true,
+      },
+      { name: "Recovered at", value: formatTime(event.occurredAt), inline: true }
+    );
+}
+
+function buildSslAlertEmbed(event: Extract<AlertEvent, { type: "SSL_ALERT" }>): EmbedBuilder {
+  const isCritical = event.metadata.condition === "expired" || event.metadata.condition === "invalid";
+  const title =
+    event.metadata.condition === "expired"
+      ? "🔴 SSL Certificate Expired"
+      : event.metadata.condition === "invalid"
+        ? "🔴 SSL Certificate Invalid"
+        : "🟠 SSL Certificate Expiring Soon";
+
+  const embed = new EmbedBuilder()
+    .setTitle(title)
+    .setColor(isCritical ? Colors.Red : Colors.Orange)
+    .addFields(
+      { name: "Service", value: truncateField(event.targetName), inline: true },
+      { name: "Condition", value: event.metadata.condition, inline: true },
+      { name: "Detected at", value: formatTime(event.occurredAt), inline: true }
+    );
+
+  if (event.metadata.validTo) {
+    embed.addFields({ name: "Expires at", value: event.metadata.validTo.slice(0, 10), inline: true });
+  }
+  if (event.metadata.daysRemaining !== undefined) {
+    embed.addFields({ name: "Days remaining", value: String(event.metadata.daysRemaining), inline: true });
+  }
+  if (event.metadata.authorizationError) {
+    embed.addFields({ name: "Detail", value: truncateField(event.metadata.authorizationError) });
+  }
+
+  return embed;
+}
+
+function buildSslRecoveredEmbed(event: Extract<AlertEvent, { type: "SSL_RECOVERED" }>): EmbedBuilder {
+  const embed = new EmbedBuilder()
+    .setTitle("🟢 SSL Certificate Renewed")
+    .setColor(Colors.Green)
+    .addFields(
+      { name: "Service", value: truncateField(event.targetName), inline: true },
+      { name: "Recovered at", value: formatTime(event.occurredAt), inline: true }
+    );
+
+  if (event.metadata.validTo) {
+    embed.addFields({ name: "Expires at", value: event.metadata.validTo.slice(0, 10), inline: true });
+  }
+  if (event.metadata.daysRemaining !== undefined) {
+    embed.addFields({ name: "Days remaining", value: String(event.metadata.daysRemaining), inline: true });
+  }
+
+  return embed;
 }
 
 function buildEmbed(event: AlertEvent): EmbedBuilder {
@@ -106,17 +211,75 @@ function buildEmbed(event: AlertEvent): EmbedBuilder {
       return buildLogMatchEmbed(event);
     case "HOST_THRESHOLD":
       return buildHostThresholdEmbed(event);
+    case "CHECK_ERROR":
+      return buildCheckErrorEmbed(event);
+    case "CHECK_RECOVERED":
+      return buildCheckRecoveredEmbed(event);
+    case "SSL_ALERT":
+      return buildSslAlertEmbed(event);
+    case "SSL_RECOVERED":
+      return buildSslRecoveredEmbed(event);
   }
 }
 
-function describeDeliveryFailure(error: unknown): string {
+function extractRetryAfterMs(error: unknown): number | undefined {
+  if (!error || typeof error !== "object") {
+    return undefined;
+  }
+
+  const record = error as {
+    retryAfter?: unknown;
+    timeToReset?: unknown;
+    rawError?: { retry_after?: unknown };
+  };
+
+  if (typeof record.retryAfter === "number" && Number.isFinite(record.retryAfter) && record.retryAfter > 0) {
+    return Math.min(record.retryAfter, MAX_RETRY_AFTER_MS);
+  }
+
+  if (typeof record.timeToReset === "number" && Number.isFinite(record.timeToReset) && record.timeToReset > 0) {
+    return Math.min(record.timeToReset, MAX_RETRY_AFTER_MS);
+  }
+
+  const rawRetryAfter = record.rawError?.retry_after;
+  if (typeof rawRetryAfter === "number" && Number.isFinite(rawRetryAfter) && rawRetryAfter > 0) {
+    return Math.min(Math.ceil(rawRetryAfter * 1000), MAX_RETRY_AFTER_MS);
+  }
+
+  return undefined;
+}
+
+function classifyDeliveryFailure(error: unknown): NotifierResult {
   if (error && typeof error === "object" && "status" in error) {
     const status = (error as { status?: unknown }).status;
     const code = "code" in error ? (error as { code?: unknown }).code : undefined;
-    return `Discord API rejected the notification (status ${String(status)}${code !== undefined ? `, code ${String(code)}` : ""})`;
+    const numericStatus = typeof status === "number" ? status : undefined;
+    const permanent = numericStatus !== undefined && PERMANENT_HTTP_STATUSES.has(numericStatus);
+    const retryAfterMs = numericStatus === 429 ? extractRetryAfterMs(error) : undefined;
+
+    return {
+      success: false,
+      permanent,
+      retryAfterMs,
+      error: `Discord API rejected the notification (status ${String(status)}${code !== undefined ? `, code ${String(code)}` : ""})`,
+    };
   }
 
-  return "failed to deliver Discord notification";
+  const retryAfterMs = extractRetryAfterMs(error);
+  if (retryAfterMs !== undefined) {
+    return {
+      success: false,
+      permanent: false,
+      retryAfterMs,
+      error: "Discord API rate limited the notification",
+    };
+  }
+
+  return {
+    success: false,
+    permanent: false,
+    error: "failed to deliver Discord notification",
+  };
 }
 
 export async function sendAlertToDiscord(target: Target, event: AlertEvent): Promise<NotifierResult> {
@@ -124,16 +287,32 @@ export async function sendAlertToDiscord(target: Target, event: AlertEvent): Pro
   try {
     webhookUrl = resolveWebhookUrl(target);
   } catch (error) {
-    return { success: false, error: error instanceof Error ? error.message : String(error) };
+    return {
+      success: false,
+      permanent: true,
+      error: error instanceof Error ? error.message : String(error),
+    };
   }
 
-  const client = new WebhookClient({ url: webhookUrl });
+  let client: WebhookClient;
+  try {
+    client = new WebhookClient({ url: webhookUrl }, { rest: { retries: 0 } });
+  } catch {
+    return {
+      success: false,
+      permanent: true,
+      error: `invalid Discord webhook URL configured in "${target.discordWebhookEnv}"`,
+    };
+  }
 
   try {
-    await client.send({ embeds: [buildEmbed(event)] });
+    await client.send({
+      embeds: [buildEmbed(event)],
+      allowedMentions: { parse: [] },
+    });
     return { success: true };
   } catch (error) {
-    return { success: false, error: describeDeliveryFailure(error) };
+    return classifyDeliveryFailure(error);
   } finally {
     client.destroy();
   }

@@ -162,15 +162,20 @@ test("Scheduler.stop resolves quickly instead of waiting for the full interval",
 test("Scheduler.stop waits for an in-flight check to finish", async () => {
   const target = buildTarget({ intervalSeconds: 1 });
   let checkFinished = false;
+  let signalStarted!: () => void;
+  const startedPromise = new Promise<void>((resolve) => {
+    signalStarted = resolve;
+  });
 
   const scheduler = new Scheduler([target], async (t) => {
+    signalStarted();
     await delay(80);
     checkFinished = true;
     return fakeResult(t.id);
   });
 
   scheduler.start();
-  await delay(10);
+  await startedPromise;
   await scheduler.stop();
 
   assert.equal(checkFinished, true);

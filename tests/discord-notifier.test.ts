@@ -99,10 +99,25 @@ test("sendAlertToDiscord fails clearly when discordWebhookEnv is not set, withou
     const result = await sendAlertToDiscord(buildTarget(), buildDownEvent());
 
     assert.equal(result.success, false);
+    assert.equal(result.permanent, true);
     assert.match(result.error ?? "", /DISCORD_NOTIFIER_TEST_WEBHOOK/);
     assert.equal(sendMock.mock.calls.length, 0);
   } finally {
     mock.restoreAll();
+  }
+});
+
+test("sendAlertToDiscord returns a failure result without throwing or leaking when webhook URL is malformed", async () => {
+  process.env.DISCORD_NOTIFIER_TEST_WEBHOOK = "https://malformed-secret-url/token-xyz-98765";
+
+  try {
+    const result = await sendAlertToDiscord(buildTarget(), buildDownEvent());
+
+    assert.equal(result.success, false);
+    assert.equal(result.permanent, true);
+    assert.doesNotMatch(result.error ?? "", /token-xyz-98765/);
+  } finally {
+    delete process.env.DISCORD_NOTIFIER_TEST_WEBHOOK;
   }
 });
 
@@ -269,7 +284,7 @@ test("sendAlertToDiscord builds a LOG_MATCH embed with pattern and matched line"
     assert.equal(embedData.title, "🟠 Log Pattern Matched");
     assert.equal(embedData.fields?.find((field) => field.name === "Matches")?.value, "1");
     assert.equal(embedData.fields?.find((field) => field.name === "Pattern")?.value, "ERROR");
-    assert.equal(embedData.fields?.find((field) => field.name === "Line")?.value, "ERROR disk full");
+    assert.equal(embedData.fields?.find((field) => field.name === "Line")?.value, "```text\nERROR disk full\n```");
   } finally {
     mock.restoreAll();
     delete process.env.DISCORD_NOTIFIER_TEST_WEBHOOK;
@@ -334,6 +349,146 @@ test("sendAlertToDiscord shows unknown for a HOST_THRESHOLD metric that could no
 
     assert.equal(embedData.fields?.find((field) => field.name === "CPU")?.value, "unknown");
     assert.equal(embedData.fields?.find((field) => field.name === "Memory")?.value, "91.0%");
+  } finally {
+    mock.restoreAll();
+    delete process.env.DISCORD_NOTIFIER_TEST_WEBHOOK;
+  }
+});
+
+test("sendAlertToDiscord marks 404 as permanent and 503, 429, RateLimitError, and network errors as transient", async () => {
+  process.env.DISCORD_NOTIFIER_TEST_WEBHOOK = FAKE_WEBHOOK_URL;
+  mock.method(WebhookClient.prototype, "destroy", () => {});
+
+  try {
+    mock.method(WebhookClient.prototype, "send", async () => {
+      throw Object.assign(new Error("Unknown Webhook"), { status: 404, code: 10015 });
+    });
+    const permanentResult = await sendAlertToDiscord(buildTarget(), buildDownEvent());
+    assert.equal(permanentResult.success, false);
+    assert.equal(permanentResult.permanent, true);
+
+    mock.restoreAll();
+    mock.method(WebhookClient.prototype, "destroy", () => {});
+    mock.method(WebhookClient.prototype, "send", async () => {
+      throw Object.assign(new Error("Service Unavailable"), { status: 503 });
+    });
+    const serverErrorResult = await sendAlertToDiscord(buildTarget(), buildDownEvent());
+    assert.equal(serverErrorResult.success, false);
+    assert.equal(serverErrorResult.permanent, false);
+
+    mock.restoreAll();
+    mock.method(WebhookClient.prototype, "destroy", () => {});
+    mock.method(WebhookClient.prototype, "send", async () => {
+      throw Object.assign(new Error("Rate Limited"), { status: 429, rawError: { retry_after: 2.5 } });
+    });
+    const rateLimitedResult = await sendAlertToDiscord(buildTarget(), buildDownEvent());
+    assert.equal(rateLimitedResult.success, false);
+    assert.equal(rateLimitedResult.permanent, false);
+    assert.equal(rateLimitedResult.retryAfterMs, 2500);
+
+    mock.restoreAll();
+    mock.method(WebhookClient.prototype, "destroy", () => {});
+    mock.method(WebhookClient.prototype, "send", async () => {
+      throw Object.assign(new Error("RateLimitError"), { timeToReset: 4200 });
+    });
+    const rateLimitErrorWithoutStatus = await sendAlertToDiscord(buildTarget(), buildDownEvent());
+    assert.equal(rateLimitErrorWithoutStatus.success, false);
+    assert.equal(rateLimitErrorWithoutStatus.permanent, false);
+    assert.equal(rateLimitErrorWithoutStatus.retryAfterMs, 4200);
+  } finally {
+    mock.restoreAll();
+    delete process.env.DISCORD_NOTIFIER_TEST_WEBHOOK;
+  }
+});
+
+test("sendAlertToDiscord builds CHECK_ERROR, CHECK_RECOVERED, and cooldown summary LOG_MATCH embeds", async () => {
+  process.env.DISCORD_NOTIFIER_TEST_WEBHOOK = FAKE_WEBHOOK_URL;
+  const sendMock = mock.method(WebhookClient.prototype, "send", async () => ({}) as never);
+  mock.method(WebhookClient.prototype, "destroy", () => {});
+
+  try {
+    await sendAlertToDiscord(buildTarget(), {
+      type: "CHECK_ERROR",
+      targetId: "target-1",
+      targetName: "App Log",
+      occurredAt: new Date(2026, 0, 1, 14, 0, 0),
+      message: "App Log monitoring check failed: log file not found",
+      metadata: { error: "log file not found" },
+    });
+
+    await sendAlertToDiscord(buildTarget(), {
+      type: "CHECK_RECOVERED",
+      targetId: "target-1",
+      targetName: "App Log",
+      occurredAt: new Date(2026, 0, 1, 14, 5, 0),
+      message: "App Log monitoring check recovered after 5m 0s",
+      metadata: { durationMs: 300_000 },
+    });
+
+    await sendAlertToDiscord(buildTarget(), {
+      type: "LOG_MATCH",
+      targetId: "target-1",
+      targetName: "App Log",
+      occurredAt: new Date(2026, 0, 1, 14, 15, 0),
+      message: "App Log accumulated 5 log match(es) during cooldown",
+      metadata: {
+        matchCount: 5,
+        matchedPattern: "ERROR",
+        matchedLine: "ERROR sample",
+        patternCounts: { ERROR: 4, FATAL: 1 },
+        isCooldownSummary: true,
+      },
+    });
+
+    const firstEmbed = (
+      sendMock.mock.calls[0].arguments[0] as { embeds: { toJSON(): Record<string, unknown> }[] }
+    ).embeds[0].toJSON() as { title?: string; fields?: { name: string; value: string }[] };
+    assert.equal(firstEmbed.title, "⚠️ Monitoring Check Failed");
+    assert.equal(firstEmbed.fields?.find((field) => field.name === "Error")?.value, "log file not found");
+
+    const secondEmbed = (
+      sendMock.mock.calls[1].arguments[0] as { embeds: { toJSON(): Record<string, unknown> }[] }
+    ).embeds[0].toJSON() as { title?: string; fields?: { name: string; value: string }[] };
+    assert.equal(secondEmbed.title, "🟢 Monitoring Check Recovered");
+    assert.equal(secondEmbed.fields?.find((field) => field.name === "Duration")?.value, "5m 0s");
+
+    const thirdEmbed = (
+      sendMock.mock.calls[2].arguments[0] as { embeds: { toJSON(): Record<string, unknown> }[] }
+    ).embeds[0].toJSON() as { title?: string; fields?: { name: string; value: string }[] };
+    assert.equal(thirdEmbed.title, "🟠 Log Pattern Summary (Cooldown)");
+    assert.equal(thirdEmbed.fields?.find((field) => field.name === "Patterns")?.value, "ERROR: 4, FATAL: 1");
+    assert.equal(thirdEmbed.fields?.find((field) => field.name === "Sample line")?.value, "```text\nERROR sample\n```");
+  } finally {
+    mock.restoreAll();
+    delete process.env.DISCORD_NOTIFIER_TEST_WEBHOOK;
+  }
+});
+
+test("sendAlertToDiscord neutralizes triple backticks and wraps matchedLine in code block against Markdown injection", async () => {
+  process.env.DISCORD_NOTIFIER_TEST_WEBHOOK = FAKE_WEBHOOK_URL;
+  const sendMock = mock.method(WebhookClient.prototype, "send", async () => ({}) as never);
+  mock.method(WebhookClient.prototype, "destroy", () => {});
+
+  try {
+    await sendAlertToDiscord(
+      buildTarget(),
+      buildLogMatchEvent({
+        metadata: {
+          matchedPattern: "ERROR",
+          matchedLine: "ERROR ```[Click here](https://evil.example)```",
+          matchCount: 1,
+        },
+      })
+    );
+
+    const payload = sendMock.mock.calls[0].arguments[0] as { embeds: { toJSON(): Record<string, unknown> }[] };
+    const embedData = payload.embeds[0].toJSON() as { fields?: { name: string; value: string }[] };
+    const lineValue = embedData.fields?.find((field) => field.name === "Line")?.value ?? "";
+
+    assert.ok(lineValue.startsWith("```text\n"));
+    assert.ok(lineValue.endsWith("\n```"));
+    const inner = lineValue.slice("```text\n".length, -"\n```".length);
+    assert.equal(inner.includes("```"), false);
   } finally {
     mock.restoreAll();
     delete process.env.DISCORD_NOTIFIER_TEST_WEBHOOK;

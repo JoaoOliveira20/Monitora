@@ -21,6 +21,7 @@ test("config/targets.example.json demonstrates every supported target type", () 
   assert.ok(types.has("http"), "expected an http example target");
   assert.ok(types.has("log"), "expected a log example target");
   assert.ok(types.has("host"), "expected a host example target");
+  assert.ok(types.has("ssl"), "expected an ssl example target");
 });
 
 test("config/targets.example.json keeps every example target disabled", () => {
@@ -37,10 +38,17 @@ test(".env.example lists every variable the project reads from process.env", () 
     "NODE_ENV",
     "MONITOR_NAME",
     "MONITORA_CONFIG_PATH",
+    "MONITORA_DB_PATH",
+    "MONITORA_HISTORY_RETENTION_DAYS",
+    "HTTP_PORT",
+    "HTTP_HOST",
+    "HTTP_TRUST_PROXY",
     "DISCORD_WEBHOOK_MAIN",
     "DISCORD_TOKEN",
     "DISCORD_CLIENT_ID",
     "DISCORD_GUILD_ID",
+    "TELEGRAM_BOT_TOKEN",
+    "TELEGRAM_CHAT_ID",
   ];
 
   for (const variableName of requiredVariableNames) {

@@ -2,971 +2,203 @@
 
 ## 1. Overview
 
-Monitora is a small, configurable monitoring platform for web services and infrastructure.
+Monitora is a configurable, resilient monitoring platform built with Node.js 22, strict TypeScript, native SQLite persistence, and Docker.
 
-Its purpose is to monitor multiple independent targets and notify operators when relevant state changes or thresholds are reached.
+Its purpose is to monitor independent targets across web endpoints, TLS certificates, log files, and host metrics; track reliable state across restarts; deliver deduplicated alerts across Discord and optional Telegram channels; and expose a safe, read-only public status page and HTTP API.
 
-The system is designed to:
+Core design principles:
 
-- run entirely through Docker;
-- use Node.js and TypeScript;
-- monitor multiple targets without modifying the monitored applications;
-- add or remove targets through configuration;
-- normalize monitoring results before processing them;
-- keep monitoring, state management, alert policy, and notification responsibilities separated;
-- use Discord as the initial notification and interaction channel;
-- remain suitable for public GitHub use and third-party forks.
-
-The architecture is intentionally smaller than a complete observability platform. The MVP should not introduce infrastructure that is not required by the defined monitoring features.
+- runs cleanly in Docker as the non-root `node` user or directly on Node.js 22+;
+- zero unnecessary external dependencies (`discord.js` is the sole runtime dependency; SQLite, HTTP server, TLS inspection, and Telegram HTTP requests use Node.js built-ins);
+- targets are managed declaratively in `config/targets.json` with live hot-reload;
+- every monitor returns a normalized `CheckResult` before downstream processing;
+- strict separation between monitoring, state management, alert policy, delivery reliability, persistence, and public presentation;
+- safe for public GitHub repositories and third-party forks (no secrets or installation targets in version control).
 
 ---
 
 ## 2. Architectural Goals
 
-The architecture prioritizes:
+Prioritized order when trade-offs arise:
 
 1. Correctness
 2. Security
 3. Simplicity
-4. Isolation between components
+4. Component isolation
 5. Testability
-6. Observability of the monitor itself
+6. Observability of Monitora itself
 7. Performance
 8. Convenience
 
-The system should be easy for a human developer to understand before it is optimized for abstraction or scale.
+---
+
+## 3. Technology Stack & Constraints
+
+- **Runtime**: Node.js `>= 22.13.0` (`node:sqlite`, `node:http`, `node:tls`, `node:fs/promises`, native `fetch`).
+- **Language**: Strict TypeScript (`noImplicitAny`, `strictNullChecks`, zero `any`).
+- **Single Runtime Dependency**: `discord.js` `14.x` (webhooks + optional slash-command bot).
+- **Persistence**: Embedded SQLite via native `node:sqlite` (`DatabaseSync`) with WAL mode and transactional `PRAGMA user_version` migrations.
+- **Packaging**: Multi-stage `Dockerfile` (`development`, `build`, `production`) based on `node:22.14-alpine` with non-root `USER node` and Docker `HEALTHCHECK`.
+
+Heavy external infrastructure (PostgreSQL, Redis, Kafka, RabbitMQ, Kubernetes, full Prometheus stacks) is intentionally excluded to keep deployment simple and self-contained.
 
 ---
 
-## 3. Technology Constraints
-
-### Runtime
-
-- Node.js 22 LTS
-- TypeScript
-- Strict TypeScript configuration
-
-### Discord
-
-- `discord.js` 14.x
-- Discord Webhooks for alerts
-- Discord Bot and Slash Commands for later interactive functionality such as `/status`
-
-### Execution
-
-Development and production must work through Docker.
-
-The project must not assume Node.js, npm, Python, or another runtime is installed on the host. The expected host requirements are Docker and Git.
-
-### Persistence
-
-The MVP uses an in-memory State Store.
-
-A future persistent implementation may be introduced behind the same State Store abstraction without requiring changes to monitors or notification components.
-
----
-
-## 4. System Boundaries
-
-Monitora is divided into two conceptual areas.
-
-### Core
-
-The core is responsible for the monitoring process itself:
-
-- loading configuration;
-- scheduling checks;
-- executing monitors;
-- normalizing results;
-- maintaining target state;
-- deciding when an alert should be emitted.
-
-### Adapters / Integrations
-
-Integrations connect the core to external systems:
-
-- Discord Webhook for notifications;
-- Discord Bot for interactive commands;
-- Node Exporter for host metrics;
-- monitored log files through read-only volumes;
-- monitored HTTP services.
-
-The core must not depend on the internal implementation details of a monitored application.
-
-Likewise, the monitoring components must not know how Discord notifications are delivered.
-
----
-
-## 5. High-Level Architecture
-
-```text
-                         targets.json
-                              |
-                              v
-                        Config Loader
-                              |
-                              v
-                           Scheduler
-                              |
-              +---------------+---------------+
-              |               |               |
-              v               v               v
-        HTTP Monitor    Host Monitor     Log Monitor
-              |               |               |
-              +---------------+---------------+
-                              |
-                              v
-                        CheckResult
-                              |
-                              v
-                         State Store
-                              |
-                              v
-                        Alert Policy
-                              |
-                              v
-                      Discord Notifier
-                              |
-                              v
-                       Discord Webhook
-
-
-Discord Bot
-     |
-     v
-Command Handler
-     |
-     v
- State Store
-     |
-     v
- /status response
-```
-
-The important architectural boundary is the normalized result.
-
-Monitors produce a common `CheckResult`. Components after the monitor do not need to know how the result was collected.
-
----
-
-## 6. Core Flow
-
-The normal monitoring flow is:
-
-```text
-Configuration
-    ↓
-Scheduler
-    ↓
-Monitor
-    ↓
-Normalized CheckResult
-    ↓
-State Store
-    ↓
-Alert Policy
-    ↓
-AlertEvent
-    ↓
-Discord Notifier
-```
-
-Each layer has one primary responsibility.
-
-### Configuration
-
-Describes what should be monitored and how it should behave.
-
-It must not contain execution logic.
-
-### Scheduler
-
-Decides when a target should be checked.
-
-It must keep target executions independent and prevent overlapping checks for the same target.
-
-### Monitor
-
-Knows how to check one type of target.
-
-It returns a normalized result and does not send Discord messages.
-
-### State Store
-
-Maintains the current known state of each target.
-
-It works with normalized results and does not depend on the internal implementation of a monitor.
-
-### Alert Policy
-
-Decides whether a state change or event should generate an alert.
-
-It is responsible for thresholds, cooldown behavior, recovery notifications, and similar alert decisions.
-
-### Discord Notifier
-
-Delivers an already-decided alert to Discord.
-
-It does not decide whether an alert should exist.
-
----
-
-## 7. Configuration
-
-The primary configuration file is:
-
-```text
-config/targets.json
-```
-
-A target describes something that Monitora should monitor.
-
-Conceptually:
-
-```json
-{
-  "version": 1,
-  "defaults": {
-    "intervalSeconds": 60,
-    "timeoutMs": 5000,
-    "failureThreshold": 2,
-    "recoveryThreshold": 1,
-    "cooldownSeconds": 900
-  },
-  "targets": [
-    {
-      "id": "example-site",
-      "name": "Example Site",
-      "type": "http",
-      "enabled": true,
-      "url": "https://example.com",
-      "method": "GET",
-      "intervalSeconds": 60,
-      "timeoutMs": 5000,
-      "failureThreshold": 2,
-      "recoveryThreshold": 1,
-      "cooldownSeconds": 900,
-      "discordChannelId": "000000000000000000",
-      "discordWebhookEnv": "DISCORD_WEBHOOK_MAIN"
-    }
-  ]
-}
-```
-
-Sensitive endpoints may use environment variables:
-
-```json
-{
-  "id": "internal-api",
-  "name": "Internal API",
-  "type": "http",
-  "enabled": true,
-  "urlEnv": "TARGET_INTERNAL_API_URL",
-  "discordChannelId": "000000000000000000",
-  "discordWebhookEnv": "DISCORD_WEBHOOK_MAIN"
-}
-```
-
-Invalid configuration must be rejected during startup with a clear error.
-
-Adding or removing a target must not require TypeScript changes.
-
----
-
-## 8. Domain Model
-
-### Target
-
-A `Target` represents something that should be monitored.
-
-Common properties:
-
-```text
-id
-name
-type
-enabled
-intervalSeconds
-timeoutMs
-failureThreshold
-recoveryThreshold
-cooldownSeconds
-discordChannelId
-discordWebhookEnv
-```
-
-Type-specific properties should only exist when required.
-
-### HTTP Target
-
-```text
-url
-urlEnv
-method
-```
-
-### Log Target
-
-```text
-path
-patterns
-```
-
-### Host Target
-
-Host monitoring may use global or target-specific thresholds.
-
----
-
-## 9. Normalized Monitoring Result
-
-Every monitor returns a common internal result.
-
-```text
-CheckResult
-├── targetId
-├── success
-├── checkedAt
-├── durationMs
-├── error
-└── metadata
-```
-
-Examples of metadata:
-
-### HTTP
-
-```text
-statusCode
-responseTime
-```
-
-### Host
-
-```text
-cpuPercent
-memoryPercent
-diskPercent
-```
-
-### Logs
-
-```text
-pattern
-line
-timestamp
-```
-
-The State Store must consume `CheckResult` rather than depend on monitor-specific implementation details.
-
----
-
-## 10. State Machine
-
-The persistent state of a target is:
-
-```text
-UNKNOWN
-UP
-DOWN
-```
-
-`RECOVERED` is an event generated by a transition, not a persistent state.
-
-Valid transitions:
-
-```text
-UNKNOWN → UP
-UNKNOWN → DOWN
-UP → DOWN
-DOWN → UP
-```
-
-### Failure transition
-
-`UP → DOWN` generates a `DOWN` event when consecutive failures reach `failureThreshold`.
-
-### Recovery transition
-
-`DOWN → UP` generates a `RECOVERED` event when consecutive successes satisfy `recoveryThreshold`.
-
----
-
-## 11. State Isolation
-
-Every target owns an independent state.
-
-Conceptually:
-
-```text
-MonitorState
-├── targetId
-├── status
-├── consecutiveFailures
-├── consecutiveSuccesses
-├── firstFailureAt
-├── lastCheckedAt
-├── lastSuccessAt
-├── lastFailureAt
-├── lastLatencyMs
-├── lastError
-└── lastAlertAt
-```
-
-A failure in one target must never change the state of another target.
-
-There must not be global shared state that couples unrelated targets.
-
----
-
-## 12. Downtime
-
-When `UP → DOWN` occurs, the State Store records `firstFailureAt` as the beginning of the detected outage.
-
-When `DOWN → UP` occurs:
-
-```text
-downtime = recoveredAt - firstFailureAt
-```
-
-The resulting duration should be formatted in a human-readable way for recovery notifications.
-
----
-
-## 13. Cooldown and Throttling
-
-Cooldown is configured independently per target.
-
-Example:
-
-```text
-cooldownSeconds = 900
-```
-
-During a persistent incident, the alert policy must prevent Discord flooding.
-
-Conceptually:
-
-```text
-DOWN alert
-    ↓
-15 minutes
-    ↓
-optional reminder
-    ↓
-15 minutes
-    ↓
-optional reminder
-```
-
-Recovery notifications are independent from the DOWN cooldown.
-
----
-
-## 14. Scheduler
-
-The scheduler must:
-
-- respect `intervalSeconds` for each target;
-- prevent concurrent checks of the same target;
-- allow different targets to run independently;
-- prevent one target failure from terminating the process;
-- record execution failures in a structured way;
-- support clean shutdown.
-
-The scheduler should not be implemented as uncontrolled independent `setInterval` calls.
-
-The conceptual execution unit is:
-
-```text
-check target
-    ↓
-wait for completion
-    ↓
-schedule next execution
-```
-
-A slow target must not block unrelated targets.
-
----
-
-## 15. HTTP Monitor
-
-The HTTP Monitor is responsible for:
-
-- making HTTP requests;
-- respecting timeout;
-- measuring latency;
-- capturing status code;
-- distinguishing HTTP failures from connection failures;
-- returning `CheckResult`.
-
-It must not send messages directly to Discord.
-
-Relevant cases include:
-
-```text
-200
-3xx
-4xx
-5xx
-timeout
-DNS error
-connection refused
-TLS error
-```
-
-Healthy behavior should be configurable without changing the monitor implementation.
-
----
-
-## 16. Host Monitoring
-
-The container must not assume that `/proc`, `/sys`, or Node.js system libraries represent the physical host correctly.
-
-The expected host metrics architecture is:
-
-```text
-Host
-└── Node Exporter
-        ↓
-    Monitora
-```
-
-Node Exporter is the expected source of host metrics.
-
-The MVP only requires:
-
-```text
-CPU
-RAM
-filesystem
-```
-
-Thresholds must be configurable.
-
-A complete Prometheus deployment should not be introduced merely to obtain CPU, RAM, and disk metrics.
-
----
-
-## 17. Log Monitoring
-
-Log files should be mounted as read-only volumes whenever possible.
-
-Example:
-
-```yaml
-volumes:
-  - /var/log/myapp:/var/log/monitored/myapp:ro
-```
-
-Example target:
-
-```json
-{
-  "id": "app-log",
-  "name": "Application Log",
-  "type": "log",
-  "enabled": true,
-  "path": "/var/log/monitored/myapp/app.log",
-  "patterns": [
-    "ERROR",
-    "CRITICAL",
-    "FATAL"
-  ],
-  "discordWebhookEnv": "DISCORD_WEBHOOK_MAIN"
-}
-```
-
-The log monitor must:
-
-- read only new lines;
-- maintain a reading offset;
-- detect truncation;
-- handle log rotation;
-- handle recreated files;
-- handle missing files;
-- handle permission errors;
-- avoid repeatedly notifying about the same line.
-
-It must not reread the entire file every cycle.
-
----
-
-## 18. Discord Notification
-
-The Discord Notifier is responsible for:
-
-- resolving the configured webhook;
-- constructing embeds;
-- sending alert events;
-- handling delivery failures.
-
-It must not decide whether an alert should be generated.
-
-The notifier receives an `AlertEvent` that has already been decided by `AlertPolicy`.
-
-```text
-AlertEvent
-├── type
-├── targetId
-├── targetName
-├── occurredAt
-├── message
-└── metadata
-```
-
-Supported event types initially include:
-
-```text
-DOWN
-RECOVERED
-HOST_THRESHOLD
-LOG_MATCH
+## 4. High-Level Architecture
+
+```mermaid
+flowchart LR
+    config[("config/targets.json")] --> loader["Config Loader &<br/>Schema Validator"]
+    reloader["Config Reloader<br/>(fs.watch + SIGHUP)"] --> loader
+    loader --> scheduler["Scheduler<br/>(per-target isolated loops)"]
+    scheduler --> dispatcher["Dispatcher"]
+    dispatcher --> http["HTTP Monitor"]
+    dispatcher --> ssl["SSL Monitor<br/>(node:tls)"]
+    dispatcher --> log["Log Monitor<br/>(tail fingerprint)"]
+    dispatcher --> host["Host Monitor<br/>(Node Exporter)"]
+    host -. "HTTP /metrics" .-> exporter[("Node Exporter")]
+    http --> store["State Store"]
+    ssl --> store
+    log --> store
+    host --> store
+    store <--> sqlite[("SQLite WAL<br/>(node:sqlite)")]
+    store --> policy["Alert Policy<br/>(thresholds, cooldown,<br/>log summary, check errors)"]
+    policy --> delivery["Alert Delivery Service<br/>(backoff, dedup, cancel,<br/>multi-channel lanes)"]
+    delivery <--> sqlite
+    delivery --> discord["Discord Webhook"]
+    delivery --> telegram["Telegram Bot API"]
+    store --> api["Public HTTP API &<br/>Status Page (node:http)"]
+    sqlite --> api
+    bot["Discord Bot<br/>(/status, /pause, /resume)"] --> store
+    bot --> scheduler
+    bot <--> sqlite
 ```
 
 ---
 
-## 19. Discord Bot and `/status`
+## 5. Module Boundaries and Responsibilities
 
-The Discord Bot is a later interaction layer.
+### Configuration (`src/config/`)
 
-The command flow is:
+- `schema.ts`: Validates `config/targets.json` (types, protocols `http:`/`https:`, finite numeric ranges, at least one notification channel per target, unique IDs) and applies `defaults`.
+- `loader.ts`: Enforces 1 MB file limit, verifies regular file, reads JSON, runs schema validation, and verifies referenced environment variables for enabled targets.
+- `reloader.ts`: Watches the config directory with debouncing (and listens for `SIGHUP`), validates candidate configs completely before swapping, preserves the previous config on error, and rolls back if applying the diff fails.
+
+### Scheduler (`src/monitoring/scheduler.ts`)
+
+- Maintains an independent async loop per enabled target (never uncontrolled `setInterval`).
+- Enforces an `inFlightByTarget` lock so rapid pause/resume or hot-reload cycles can never run overlapping checks for the same target.
+- Supports differential `updateTargets()` (adding, removing, or updating individual targets without restarting unrelated loops; waking long intervals immediately when a target changes).
+- Supports per-target and global `pause` / `resume` state synchronized with SQLite.
+
+### Monitors (`src/monitoring/`, `src/logs/`, `src/system/`)
+
+Monitors perform checks and return normalized `CheckResult` values. They **never** send alerts or read notification credentials.
+
+- **HTTP Monitor (`src/monitoring/http-monitor.ts`)**: `fetch` with `redirect: "manual"`, `AbortSignal` timeout, body cancellation (`response.body?.cancel()`), sanitized error descriptions, and HTTP `2xx`/`3xx` success criteria.
+- **SSL Monitor (`src/monitoring/ssl-monitor.ts`)**: Direct `node:tls` inspection supporting `https://` targets (`url` or `urlEnv`), IPv6 bracket normalization, RFC 6066 SNI safety (omitting `servername` for raw IP literals), full certificate chain expiration checks, and strict separation between real certificate problems (`expiring_soon`, `expired`, `invalid`) and verification transport errors (`isCheckError: true`).
+- **Log Monitor (`src/logs/log-monitor.ts`)**: Opens file descriptors atomically (`open` + `handle.stat({ bigint: true })`), reads incrementally with a 4 MB per-cycle cap, tracks 64-bit string inodes plus a 64-byte hex tail fingerprint to detect rotation/truncation even across inode reuse or `copytruncate`, and returns `isCheckError: true` when files disappear or lose permissions.
+- **Host Monitor (`src/system/host-metrics.ts`)**: Scrapes Prometheus Node Exporter metrics (`prometheus-parser.ts`), computes CPU deltas across persisted counter baselines, evaluates memory and disk mountpoint thresholds, and returns `isCheckError: true` when Node Exporter is unreachable or returns a non-2xx HTTP status.
+
+### State Store (`src/monitoring/state-store.ts`)
+
+Maintains isolated per-target `MonitorState` (`UNKNOWN`, `UP`, `DOWN`):
+
+- Preserves `firstFailureAt` from the first consecutive failure while `UP` so reported downtime reflects true outage duration rather than only post-threshold time.
+- Tracks `checkError` separately from service outage state so check execution problems generate `CHECK_ERROR` / `CHECK_RECOVERED` instead of false `DOWN` / `HOST_THRESHOLD` / `LOG_MATCH` alerts.
+- Accumulates log pattern matches occurring during cooldown in `pendingLogSummary` and exposes atomic snapshot drain (`takePendingLogSummary`) so events are neither lost nor double-sent if delivery fails.
+
+### Alert Policy (`src/monitoring/alert-policy.ts`)
+
+Pure decision engine converting `StateTransition` + `CheckResult` into `AlertEvent` instances:
+
+- Event types: `DOWN`, `RECOVERED`, `HOST_THRESHOLD`, `LOG_MATCH` (including cooldown summaries marked with `isCooldownSummary: true`), `CHECK_ERROR`, `CHECK_RECOVERED`, `SSL_ALERT` (carrying `condition: "expiring_soon" | "expired" | "invalid"`), and `SSL_RECOVERED`.
+- Enforces cooldown reminders for persistent failures and daily-rate-limited SSL alerts (persisted in SQLite `target_alert_markers`), with immediate escalation if an expiring certificate becomes expired.
+- Flushes accumulated log match summaries once cooldown expires.
+
+### Reliable Multi-Channel Alert Delivery (`src/monitoring/alert-delivery.ts`, `src/discord/notifier.ts`, `src/notifications/`)
+
+- Resolves per-target channels (`discord`, `telegram`, or both) through `createDefaultNotificationChannels()`.
+- Runs independent delivery lanes per channel so an outage in Discord never blocks Telegram (and vice versa).
+- Implements exponential backoff (`1s → 2s → 4s`), respects HTTP `429 Retry-After` (capped at 60s), and fails fast on permanent errors (`400`, `401`, `403`, `404`, missing env var, malformed URL/token).
+- Deduplicates alerts (`deliveredKeys` + `activeLockKeys` + `pendingDeliveries`), persists pending deliveries and delivered keys in SQLite across restarts, cancels stale opposite events (`DOWN`↔`RECOVERED`, `CHECK_ERROR`↔`CHECK_RECOVERED`, `SSL_ALERT` condition escalation / `SSL_RECOVERED`), and records `lastAlertAt` only after confirmed delivery.
+- Redacts sensitive credentials (such as Telegram `/bot<TOKEN>`) before logging any error.
+
+### Persistence Layer (`src/storage/`)
+
+- `database.ts`: Opens SQLite with `WAL`, `synchronous=NORMAL`, `busy_timeout=5000`, `foreign_keys=ON`, runs `PRAGMA quick_check`, executes migrations, and checkpoints WAL on shutdown.
+- `migrations.ts`: Transactional `PRAGMA user_version` schema migrations (currently v2: `target_states` including per-target `paused`/`paused_at`/`paused_by`, `check_history`, `incidents`, `log_read_states` with `inode TEXT`, `host_cpu_baselines`, `pending_alert_deliveries` with `channel_name`, `delivered_alert_keys`, and `target_alert_markers` including `system:global_pause`).
+- `repository.ts`: Encapsulates all SQL queries, SQL-side bucket aggregation for 7d/30d latency charts, daily uptime buckets, public-filtered incident queries, and automatic history retention pruning. Runtime persistence errors are caught and logged without terminating monitoring loops.
+
+### Public HTTP API & Status Page (`src/http/`)
+
+- `public-status.ts`: Strict allowlist DTO builder that computes overall status, 24h/7d/30d uptime, 30-day daily bars, bucketed latency series, and sanitized incident summaries without ever exposing internal URLs, logs, raw errors, stack traces, or env var names.
+- `status-page.ts`: Self-contained responsive HTML, CSS, and DOM-safe JavaScript (zero `innerHTML`, zero external CDNs).
+- `server.ts`: Native `node:http` read-only server (`GET`/`HEAD`) with strict CSP and security headers, bounded per-IP rate limiting (`ClientRateLimiter`), bounded 2s TTL micro-cache, Slowloris timeouts, and reverse-proxy-safe `X-Forwarded-For` handling.
+
+### Discord Bot (`src/discord/bot.ts`, `src/commands/`)
+
+- Optional slash-command interface registering `/status`, `/pause`, and `/resume`.
+- Pure formatting (`src/commands/status.ts`) and authorization/control (`src/commands/control.ts`) functions with no direct dependency on `discord.js` runtime state.
+- `/pause` and `/resume` enforce guild-only execution (`setDMPermission(false)`), optional `DISCORD_GUILD_ID` boundary, runtime `ManageGuild`/`Administrator` permission checks, `allowedMentions: { parse: [] }`, and audit logging.
+
+---
+
+## 6. Key Architectural Decisions
+
+| Decision | Choice | Rationale |
+| --- | --- | --- |
+| Embedded SQLite via `node:sqlite` | Native Node 22 built-in (`DatabaseSync`) | Zero native C++ compilation (`better-sqlite3` build toolchains avoided in Alpine Docker), synchronous simplicity with WAL concurrency, single portable file. |
+| Native `node:http` + self-contained UI | No Express/Fastify/React bundle | Minimal attack surface, zero supply-chain bloat, instant startup, strict CSP without inline script hazards or third-party CDNs. |
+| 64-bit string inodes + 64-byte tail fingerprint | `handle.stat({ bigint: true })` + `inode TEXT` | Prevents `ERR_OUT_OF_RANGE` on 64-bit NTFS/XFS filesystems and catches `copytruncate` or inode reuse where inode-only checks fail. |
+| Separate `CHECK_ERROR` from service `DOWN` | Dedicated state field & event pair | Prevents operators from receiving misleading "service down" or "threshold exceeded" pages when the real fault is a missing log file or unreachable Node Exporter. |
+| Per-channel delivery queues in SQLite | `channel_name` dimension in `pending_alert_deliveries` | Guarantees channel independence (Telegram keeps working during Discord outages) and restart durability without introducing Redis/RabbitMQ. |
+| Default-private public status exposure | `public: false` default for `log`, `host`, and `urlEnv` | Fail-closed posture ensures internal infrastructure cannot accidentally leak on a public status page. |
+
+---
+
+## 7. Permanent Architectural Rules
+
+1. **Monitors never send notifications** — they return normalized `CheckResult` objects.
+2. **Discord/Telegram adapters never run monitoring logic** — they deliver decided `AlertEvent`s or read current state.
+3. **Alert Policy owns alert decisions** — delivery services only transport and retry decided events.
+4. **Configuration is declarative** — adding/removing targets never requires TypeScript edits.
+5. **State is strictly isolated per target** — one failing target never corrupts or blocks another.
+6. **Public API is strictly read-only and sanitized** — no admin mutations, no internal URLs, logs, errors, or secrets.
+7. **Secrets live exclusively in environment variables** — never in source code, committed config, or logs.
+
+---
+
+## 8. Project Structure
 
 ```text
-Discord Bot
-    ↓
-Command Handler
-    ↓
-State Store
-    ↓
-Status response
+.github/workflows/ci.yml        GitHub Actions CI (typecheck, test, build)
+config/
+  targets.example.json          Public example configuration (versioned)
+  targets.json                  Local configuration (git-ignored)
+docs/
+  images/                       Cover artwork and real status page screenshots
+  API.md                        Public HTTP API reference
+  ARCHITECTURE.md               System architecture and design decisions
+  CONFIGURATION.md              Configuration and secrets workflow
+  DEPLOYMENT.md                 Production deployment guide (Docker + HTTPS)
+  INSTALLATION.md               Local and Docker setup guide
+  OPERATIONS.md                 Operations, backups, retention, troubleshooting
+  PROGRESS.md                   Historical development log
+  PROJECT_BLUEPRINT.md          Original specification
+src/
+  commands/                     Pure /status formatting and /pause + /resume control
+  config/                       Schema validation, loader, and hot-reloader
+  discord/                      Discord bot and webhook notifier
+  http/                         Read-only HTTP server, public DTOs, status page UI
+  logs/                         Incremental log monitor with tail-fingerprint rotation
+  monitoring/                   Scheduler, dispatcher, HTTP/SSL monitors, state store,
+                                alert policy, multi-channel alert delivery, parser
+  notifications/                Telegram sender and multi-channel resolver
+  storage/                      SQLite database, migrations, and repository
+  system/                       Host monitor (Node Exporter)
+  types/                        Shared domain types
+  utils/                        Formatting helpers
+  index.ts                      Application entry point and lifecycle orchestration
+tests/                          Automated test suite (node:test via tsx)
 ```
-
-`/status` must read the current known state.
-
-It must not rerun every healthcheck.
-
-This keeps the command fast and preserves the separation between monitoring execution and interaction.
-
----
-
-## 20. Persistence
-
-The initial State Store is in memory.
-
-The interface should allow a future persistent implementation without requiring changes to:
-
-- monitors;
-- alert policy;
-- Discord notification;
-- command handling.
-
-Known MVP limitation:
-
-> Restarting the container loses in-memory monitoring history.
-
-This is acceptable for the MVP and should remain documented.
-
-No database should be introduced in the MVP without an explicit requirement.
-
----
-
-## 21. Error Handling
-
-An individual monitoring failure must never terminate the main process.
-
-Expected flow:
-
-```text
-Monitor failure
-    ↓
-failed CheckResult
-    ↓
-State update
-    ↓
-Alert decision
-    ↓
-continue monitoring
-```
-
-Discord delivery failures must be handled and logged without corrupting monitor state.
-
-Critical configuration failures may prevent startup when the application cannot operate correctly.
-
----
-
-## 22. Graceful Shutdown
-
-The application must handle:
-
-```text
-SIGTERM
-SIGINT
-```
-
-During shutdown it should:
-
-1. stop scheduling new checks;
-2. wait for in-progress operations when possible;
-3. close Discord clients;
-4. exit with an appropriate process code.
-
----
-
-## 23. Security
-
-Secrets must never be committed.
-
-Examples include:
-
-```text
-Discord tokens
-Discord webhooks
-API keys
-passwords
-sensitive internal URLs
-credentials
-cookies
-private certificates
-```
-
-Use `.env.example` as a reference.
-
-The real `.env` file must remain outside Git.
-
-Secrets must not be printed completely in logs.
-
-Errors containing credentials, authenticated URLs, or tokens must be sanitized before logging or sending to Discord.
-
-Log volumes should be read-only whenever possible.
-
----
-
-## 24. Docker Architecture
-
-The project must work entirely through Docker for both development and production.
-
-The expected Docker structure includes:
-
-- development stage;
-- build stage;
-- production stage.
-
-The base runtime is Node.js 22.
-
-Development should mount local source code and keep `node_modules` in a dedicated volume.
-
-Example development compose pattern:
-
-```yaml
-services:
-  monitor:
-    build:
-      context: .
-      target: development
-    env_file:
-      - .env
-    volumes:
-      - .:/app
-      - node_modules:/app/node_modules
-    restart: unless-stopped
-
-volumes:
-  node_modules:
-```
-
-Ports should not be published unless the application actually needs to receive external HTTP traffic.
-
----
-
-## 25. Project Structure
-
-The initial target structure is:
-
-```text
-monitora/
-├── config/
-│   └── targets.json
-├── logs/
-│   └── .gitkeep
-├── src/
-│   ├── commands/
-│   │   └── status.ts
-│   ├── config/
-│   │   ├── loader.ts
-│   │   └── schema.ts
-│   ├── discord/
-│   │   ├── bot.ts
-│   │   └── notifier.ts
-│   ├── logs/
-│   │   └── log-monitor.ts
-│   ├── monitoring/
-│   │   ├── http-monitor.ts
-│   │   ├── scheduler.ts
-│   │   └── state-store.ts
-│   ├── system/
-│   │   └── host-metrics.ts
-│   ├── types/
-│   │   └── index.ts
-│   └── index.ts
-├── .dockerignore
-├── .env.example
-├── .gitignore
-├── docker-compose.yml
-├── Dockerfile
-├── package.json
-├── package-lock.json
-├── tsconfig.json
-└── README.md
-```
-
-New monitor types should have their own modules.
-
-`index.ts` and `scheduler.ts` must not become monolithic files.
-
----
-
-## 26. Extension Model
-
-The architecture should allow additional monitor types without requiring changes throughout the system.
-
-Potential future monitor types mentioned by the blueprint include:
-
-```text
-http
-tcp
-docker
-database
-ssl
-ping
-log
-host
-```
-
-These are extension possibilities, not MVP requirements.
-
-A new monitor should fit the same conceptual pipeline:
-
-```text
-New Monitor
-    ↓
-CheckResult
-    ↓
-State Store
-    ↓
-Alert Policy
-    ↓
-Discord Notifier
-```
-
-Adding a monitor type must not require modifying every existing monitor.
-
----
-
-## 27. Testing Strategy
-
-Minimum unit-test coverage should include:
-
-- `UNKNOWN → UP`;
-- `UP → DOWN`;
-- `DOWN → UP`;
-- failure threshold;
-- recovery threshold;
-- cooldown;
-- downtime calculation;
-- configuration parsing;
-- HTTP success;
-- HTTP error;
-- HTTP timeout;
-- invalid HTTP status behavior;
-- incremental log reading.
-
-Tests must not depend on a real Discord environment.
-
-Discord integration tests should only be introduced when they provide clear value and should use appropriate environment variables.
-
----
-
-## 28. Architectural Rules
-
-These rules are permanent boundaries:
-
-### Rule 1 — Monitors do not know Discord
-
-A monitor produces a normalized result.
-
-It does not send notifications.
-
-### Rule 2 — Discord does not own monitoring logic
-
-The Discord integration receives events or reads state.
-
-It does not perform healthchecks as part of normal notification processing.
-
-### Rule 3 — Alert Policy decides whether to alert
-
-The notifier only delivers decisions already made by the alert policy.
-
-### Rule 4 — Configuration describes behavior
-
-Configuration defines targets and thresholds.
-
-It does not contain executable business logic.
-
-### Rule 5 — State is per target
-
-One target must never modify another target's monitoring state.
-
-### Rule 6 — Core works with normalized data
-
-The State Store and Alert Policy should not depend on HTTP-specific, log-specific, or host-specific implementation details.
-
-### Rule 7 — External integrations remain replaceable
-
-The core should not be tightly coupled to Discord implementation details.
-
-### Rule 8 — MVP remains small
-
-Do not introduce databases, Redis, Kafka, RabbitMQ, Kubernetes, dashboards, full Prometheus infrastructure, or other major components unless a concrete requirement requires them.
-
----
-
-## 29. Non-Goals
-
-The following are outside the MVP unless explicitly added as requirements:
-
-- full observability platform;
-- web dashboard;
-- database-backed history;
-- Redis;
-- Kafka;
-- RabbitMQ;
-- Kubernetes;
-- full Prometheus stack;
-- application-specific business logic;
-- modifying monitored applications;
-- complex analytics.
-
-The architecture may allow future expansion, but future possibilities must not become unnecessary MVP infrastructure.
-
----
-
-## 30. Architectural Acceptance Test
-
-The most important architectural test is:
-
-> A third party should be able to fork Monitora, configure credentials, add or remove targets through configuration, and start the monitor without modifying the source code for the monitored targets.
-
-If achieving a new target requires changing monitoring core code, the architecture should be reviewed.
-
----
-
-## 31. Source of Truth
-
-The original `AI_DEVELOPMENT_BLUEPRINT.md` remains the broader project blueprint.
-
-This document reorganizes its technical architecture into a more focused reference for implementation.
-
-When a requirement is not specified here, consult the original blueprint before introducing a new architectural decision.
-

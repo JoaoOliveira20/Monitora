@@ -143,6 +143,64 @@ test("StateStore computes downtime from the first failure of the outage, not fro
   assert.equal(recovered?.downtimeMs, (300 - 0) * 1000);
 });
 
+test("StateStore preserves firstFailureAt on the first failure while UP and computes real downtime", () => {
+  const store = new StateStore();
+  const target = buildTarget({ failureThreshold: 2, recoveryThreshold: 1 });
+
+  store.recordCheckResult(target, buildResult({ success: true, checkedAt: at(0) }));
+  const firstFailure = store.recordCheckResult(target, buildResult({ success: false, error: "timeout", checkedAt: at(60) }));
+
+  assert.equal(firstFailure, undefined);
+  assert.equal(store.getState("target-1")?.status, "UP");
+  assert.deepEqual(store.getState("target-1")?.firstFailureAt, at(60));
+
+  const confirmedDown = store.recordCheckResult(target, buildResult({ success: false, error: "timeout", checkedAt: at(120) }));
+  assert.equal(confirmedDown?.previousStatus, "UP");
+  assert.equal(confirmedDown?.newStatus, "DOWN");
+  assert.deepEqual(store.getState("target-1")?.firstFailureAt, at(60));
+
+  const recovered = store.recordCheckResult(target, buildResult({ success: true, checkedAt: at(300) }));
+  assert.equal(recovered?.newStatus, "UP");
+  assert.equal(recovered?.downtimeMs, (300 - 60) * 1000);
+});
+
+test("StateStore clears firstFailureAt if an UP target succeeds before reaching failureThreshold", () => {
+  const store = new StateStore();
+  const target = buildTarget({ failureThreshold: 2, recoveryThreshold: 1 });
+
+  store.recordCheckResult(target, buildResult({ success: true, checkedAt: at(0) }));
+  store.recordCheckResult(target, buildResult({ success: false, checkedAt: at(60) }));
+  store.recordCheckResult(target, buildResult({ success: true, checkedAt: at(120) }));
+
+  assert.equal(store.getState("target-1")?.firstFailureAt, undefined);
+
+  store.recordCheckResult(target, buildResult({ success: false, checkedAt: at(180) }));
+  store.recordCheckResult(target, buildResult({ success: false, checkedAt: at(240) }));
+  const recovered = store.recordCheckResult(target, buildResult({ success: true, checkedAt: at(300) }));
+
+  assert.equal(recovered?.downtimeMs, (300 - 180) * 1000);
+});
+
+test("StateStore preserves firstFailureAt and lastError during partial recovery while still DOWN", () => {
+  const store = new StateStore();
+  const target = buildTarget({ failureThreshold: 2, recoveryThreshold: 2 });
+
+  store.recordCheckResult(target, buildResult({ success: true, checkedAt: at(0) }));
+  store.recordCheckResult(target, buildResult({ success: false, error: "connection refused", checkedAt: at(60) }));
+  store.recordCheckResult(target, buildResult({ success: false, error: "connection refused", checkedAt: at(120) }));
+
+  const partialRecovery = store.recordCheckResult(target, buildResult({ success: true, checkedAt: at(180) }));
+  assert.equal(partialRecovery, undefined);
+  assert.equal(store.getState("target-1")?.status, "DOWN");
+  assert.deepEqual(store.getState("target-1")?.firstFailureAt, at(60));
+  assert.equal(store.getState("target-1")?.lastError, "connection refused");
+
+  const recovered = store.recordCheckResult(target, buildResult({ success: true, checkedAt: at(240) }));
+  assert.equal(recovered?.newStatus, "UP");
+  assert.equal(recovered?.downtimeMs, (240 - 60) * 1000);
+  assert.equal(store.getState("target-1")?.lastError, undefined);
+});
+
 test("StateStore clears firstFailureAt once recovered", () => {
   const store = new StateStore();
   const target = buildTarget({ failureThreshold: 1, recoveryThreshold: 1 });
@@ -239,4 +297,78 @@ test("StateStore keeps state isolated between targets", () => {
   assert.equal(store.getState("target-a")?.status, "DOWN");
   assert.equal(store.getState("target-b")?.status, "UP");
   assert.equal(store.getAllStates().length, 2);
+});
+
+test("StateStore tracks monitoring check errors separately without flipping target status to DOWN", () => {
+  const store = new StateStore();
+  const target = buildTarget({ failureThreshold: 1 });
+
+  store.recordCheckResult(target, buildResult({ success: true, checkedAt: at(0) }));
+  const errorTransition = store.recordCheckResult(
+    target,
+    buildResult({ success: false, isCheckError: true, error: "log file not found", checkedAt: at(60) })
+  );
+
+  assert.equal(errorTransition, undefined);
+  assert.equal(store.getState("target-1")?.status, "UP");
+  assert.equal(store.getState("target-1")?.consecutiveFailures, 0);
+  assert.equal(store.getState("target-1")?.checkError, "log file not found");
+  assert.deepEqual(store.getState("target-1")?.checkErrorSince, at(60));
+
+  store.recordCheckResult(
+    target,
+    buildResult({ success: false, isCheckError: true, error: "log file not found", checkedAt: at(120) })
+  );
+  assert.deepEqual(store.getState("target-1")?.checkErrorSince, at(60));
+
+  store.recordAlertSent("target-1", at(60), "CHECK_ERROR");
+  assert.equal(store.getState("target-1")?.checkErrorAlerted, true);
+  assert.equal(store.getState("target-1")?.lastAlertAt, undefined);
+
+  store.recordCheckResult(target, buildResult({ success: true, checkedAt: at(180) }));
+  assert.equal(store.getState("target-1")?.checkError, undefined);
+  assert.equal(store.getState("target-1")?.checkErrorRecoveryPending, true);
+  assert.equal(store.getState("target-1")?.checkErrorRecoveredDurationMs, 120_000);
+
+  store.clearCheckErrorRecoveryPending("target-1");
+  assert.equal(store.getState("target-1")?.checkErrorRecoveryPending, false);
+  assert.equal(store.getState("target-1")?.checkErrorRecoveredDurationMs, undefined);
+});
+
+test("StateStore recordAlertSent ignores stale CHECK_ERROR once recovered and does not clobber lastAlertAt on RECOVERED", () => {
+  const store = new StateStore();
+  const target = buildTarget({ failureThreshold: 1 });
+
+  store.recordCheckResult(target, buildResult({ success: false, checkedAt: at(0) }));
+  store.recordAlertSent("target-1", at(10), "DOWN");
+  store.recordAlertSent("target-1", at(50), "RECOVERED");
+  assert.deepEqual(store.getState("target-1")?.lastAlertAt, at(10));
+
+  store.recordAlertSent("target-1", at(60), "CHECK_ERROR");
+  assert.equal(store.getState("target-1")?.checkErrorAlerted, false);
+});
+
+test("StateStore accumulateLogMatches and takePendingLogSummary aggregate counts and drain atomically", () => {
+  const store = new StateStore();
+
+  store.accumulateLogMatches(
+    "log-1",
+    { matchCount: 2, matchedPattern: "ERROR", matchedLine: "ERROR first", patternCounts: { ERROR: 2 } },
+    at(10)
+  );
+  store.accumulateLogMatches(
+    "log-1",
+    { matchCount: 1, matchedPattern: "FATAL", matchedLine: "FATAL second", patternCounts: { FATAL: 1 } },
+    at(20)
+  );
+
+  const drained = store.takePendingLogSummary("log-1");
+  assert.deepEqual(drained, {
+    totalMatches: 3,
+    patternCounts: { ERROR: 2, FATAL: 1 },
+    sampleLine: "ERROR first",
+    firstMatchedAt: at(10),
+    lastMatchedAt: at(20),
+  });
+  assert.equal(store.getState("log-1")?.pendingLogSummary, undefined);
 });

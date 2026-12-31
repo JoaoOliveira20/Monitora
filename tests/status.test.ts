@@ -154,6 +154,45 @@ test("buildStatusResponse shows a placeholder for a host target with no metrics 
   assert.match(response, /no metrics available yet/);
 });
 
+test("buildStatusResponse shows CHECK ERROR for a host target when Node Exporter is unreachable", () => {
+  const target = buildHostTarget();
+  const store = new StateStore();
+  store.recordCheckResult(
+    target,
+    buildResult(target.id, {
+      success: false,
+      isCheckError: true,
+      error: "connection refused",
+      checkedAt: at(0),
+      metadata: {},
+    })
+  );
+
+  const response = buildStatusResponse("Monitora", [target], store, at(0));
+
+  assert.match(response, /⚠️ My Server\nCHECK ERROR · connection refused/);
+});
+
+test("buildStatusResponse shows CHECK ERROR for a log target even when previously UP", () => {
+  const target = buildLogTarget();
+  const store = new StateStore();
+  store.recordCheckResult(target, buildResult(target.id, { success: true, checkedAt: at(0) }));
+  store.recordCheckResult(
+    target,
+    buildResult(target.id, {
+      success: false,
+      isCheckError: true,
+      error: "permission denied reading log file",
+      checkedAt: at(60),
+      metadata: { matchCount: 0 },
+    })
+  );
+
+  const response = buildStatusResponse("Monitora", [target], store, at(60));
+
+  assert.match(response, /⚠️ App Log\nCHECK ERROR · permission denied reading log file/);
+});
+
 test("buildStatusResponse lists multiple targets of different types in the given order", () => {
   const httpTarget = buildHttpTarget();
   const logTarget = buildLogTarget();

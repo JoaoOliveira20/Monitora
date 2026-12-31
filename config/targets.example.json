@@ -13,14 +13,18 @@
       "name": "Example Website",
       "type": "http",
       "enabled": false,
+      "public": true,
       "url": "https://example.com",
-      "discordWebhookEnv": "DISCORD_WEBHOOK_MAIN"
+      "discordWebhookEnv": "DISCORD_WEBHOOK_MAIN",
+      "telegramBotTokenEnv": "TELEGRAM_BOT_TOKEN",
+      "telegramChatIdEnv": "TELEGRAM_CHAT_ID"
     },
     {
       "id": "example-internal-api",
       "name": "Example Internal API",
       "type": "http",
       "enabled": false,
+      "public": false,
       "urlEnv": "EXAMPLE_INTERNAL_API_URL",
       "method": "GET",
       "discordWebhookEnv": "DISCORD_WEBHOOK_MAIN"
@@ -44,6 +48,16 @@
       "cpuThresholdPercent": 90,
       "memoryThresholdPercent": 90,
       "diskThresholdPercent": 90,
+      "discordWebhookEnv": "DISCORD_WEBHOOK_MAIN"
+    },
+    {
+      "id": "example-ssl-certificate",
+      "name": "Example SSL Certificate",
+      "type": "ssl",
+      "enabled": false,
+      "public": true,
+      "url": "https://example.com",
+      "warnDaysBeforeExpiry": 14,
       "discordWebhookEnv": "DISCORD_WEBHOOK_MAIN"
     }
   ]

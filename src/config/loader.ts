@@ -1,11 +1,12 @@
-import { readFileSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 
 import { ConfigValidationError, parseMonitoraConfig, type MonitoraConfig, type Target } from "./schema.js";
 
 const DEFAULT_CONFIG_PATH = resolve(process.cwd(), "config/targets.json");
+const MAX_CONFIG_FILE_BYTES = 1024 * 1024;
 
-function resolveDefaultConfigPath(): string {
+export function resolveDefaultConfigPath(): string {
   return process.env.MONITORA_CONFIG_PATH || DEFAULT_CONFIG_PATH;
 }
 
@@ -16,6 +17,13 @@ function getErrorMessage(error: unknown): string {
 function readConfigFile(configPath: string): unknown {
   let fileContents: string;
   try {
+    const stats = statSync(configPath);
+    if (!stats.isFile()) {
+      throw new Error("path is not a regular file");
+    }
+    if (stats.size > MAX_CONFIG_FILE_BYTES) {
+      throw new Error(`configuration file exceeds maximum allowed size (${MAX_CONFIG_FILE_BYTES} bytes)`);
+    }
     fileContents = readFileSync(configPath, "utf-8");
   } catch (error) {
     throw new ConfigValidationError(
@@ -42,9 +50,16 @@ function requireEnvVariable(variableName: string, targetId: string, field: strin
 }
 
 function validateEnabledTargetEnvironment(target: Target): void {
-  requireEnvVariable(target.discordWebhookEnv, target.id, "discordWebhookEnv");
+  if (target.discordWebhookEnv) {
+    requireEnvVariable(target.discordWebhookEnv, target.id, "discordWebhookEnv");
+  }
 
-  if (target.type === "http" && target.urlEnv) {
+  if (target.telegramBotTokenEnv && target.telegramChatIdEnv) {
+    requireEnvVariable(target.telegramBotTokenEnv, target.id, "telegramBotTokenEnv");
+    requireEnvVariable(target.telegramChatIdEnv, target.id, "telegramChatIdEnv");
+  }
+
+  if ((target.type === "http" || target.type === "ssl") && target.urlEnv) {
     requireEnvVariable(target.urlEnv, target.id, "urlEnv");
   }
 }
