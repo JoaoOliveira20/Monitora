@@ -144,6 +144,56 @@ function buildCheckRecoveredEmbed(event: Extract<AlertEvent, { type: "CHECK_RECO
     );
 }
 
+function buildSslAlertEmbed(event: Extract<AlertEvent, { type: "SSL_ALERT" }>): EmbedBuilder {
+  const isCritical = event.metadata.condition === "expired" || event.metadata.condition === "invalid";
+  const title =
+    event.metadata.condition === "expired"
+      ? "🔴 SSL Certificate Expired"
+      : event.metadata.condition === "invalid"
+        ? "🔴 SSL Certificate Invalid"
+        : "🟠 SSL Certificate Expiring Soon";
+
+  const embed = new EmbedBuilder()
+    .setTitle(title)
+    .setColor(isCritical ? Colors.Red : Colors.Orange)
+    .addFields(
+      { name: "Service", value: truncateField(event.targetName), inline: true },
+      { name: "Condition", value: event.metadata.condition, inline: true },
+      { name: "Detected at", value: formatTime(event.occurredAt), inline: true }
+    );
+
+  if (event.metadata.validTo) {
+    embed.addFields({ name: "Expires at", value: event.metadata.validTo.slice(0, 10), inline: true });
+  }
+  if (event.metadata.daysRemaining !== undefined) {
+    embed.addFields({ name: "Days remaining", value: String(event.metadata.daysRemaining), inline: true });
+  }
+  if (event.metadata.authorizationError) {
+    embed.addFields({ name: "Detail", value: truncateField(event.metadata.authorizationError) });
+  }
+
+  return embed;
+}
+
+function buildSslRecoveredEmbed(event: Extract<AlertEvent, { type: "SSL_RECOVERED" }>): EmbedBuilder {
+  const embed = new EmbedBuilder()
+    .setTitle("🟢 SSL Certificate Renewed")
+    .setColor(Colors.Green)
+    .addFields(
+      { name: "Service", value: truncateField(event.targetName), inline: true },
+      { name: "Recovered at", value: formatTime(event.occurredAt), inline: true }
+    );
+
+  if (event.metadata.validTo) {
+    embed.addFields({ name: "Expires at", value: event.metadata.validTo.slice(0, 10), inline: true });
+  }
+  if (event.metadata.daysRemaining !== undefined) {
+    embed.addFields({ name: "Days remaining", value: String(event.metadata.daysRemaining), inline: true });
+  }
+
+  return embed;
+}
+
 function buildEmbed(event: AlertEvent): EmbedBuilder {
   switch (event.type) {
     case "DOWN":
@@ -158,6 +208,10 @@ function buildEmbed(event: AlertEvent): EmbedBuilder {
       return buildCheckErrorEmbed(event);
     case "CHECK_RECOVERED":
       return buildCheckRecoveredEmbed(event);
+    case "SSL_ALERT":
+      return buildSslAlertEmbed(event);
+    case "SSL_RECOVERED":
+      return buildSslRecoveredEmbed(event);
   }
 }
 

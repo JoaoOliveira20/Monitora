@@ -1,11 +1,23 @@
 import type { Target } from "../config/schema.js";
 import type { StateStore } from "../monitoring/state-store.js";
-import type { HostCheckMetadata, MonitorState, TargetStatus } from "../types/index.js";
+import type { HostCheckMetadata, MonitorState, SslCheckMetadata, TargetStatus } from "../types/index.js";
 import { formatDuration } from "../utils/format.js";
 
-function statusEmoji(state: MonitorState | undefined): string {
+function statusEmoji(target: Target, state: MonitorState | undefined): string {
   if (state?.checkError) {
     return "⚠️";
+  }
+  if (target.type === "ssl") {
+    const sslMetadata = state?.lastMetadata as SslCheckMetadata | undefined;
+    if (sslMetadata?.condition === "valid") {
+      return "🟢";
+    }
+    if (sslMetadata?.condition === "expiring_soon") {
+      return "🟠";
+    }
+    if (sslMetadata?.condition === "expired" || sslMetadata?.condition === "invalid") {
+      return "🔴";
+    }
   }
   const status: TargetStatus | undefined = state?.status;
   if (status === "UP") {
@@ -63,6 +75,35 @@ function formatHostLine(state: MonitorState | undefined): string {
   return parts.length > 0 ? parts.join(" · ") : "no metrics available yet";
 }
 
+function formatSslLine(state: MonitorState | undefined): string {
+  if (state?.checkError) {
+    return `CHECK ERROR · ${state.checkError}`;
+  }
+
+  if (!state || state.status === "UNKNOWN") {
+    return "UNKNOWN · waiting for first check";
+  }
+
+  const metadata = state.lastMetadata as SslCheckMetadata | undefined;
+  if (!metadata) {
+    return state.status;
+  }
+
+  if (metadata.condition === "expired") {
+    return "SSL · EXPIRED";
+  }
+  if (metadata.condition === "invalid") {
+    return "SSL · INVALID";
+  }
+  if (metadata.condition === "expiring_soon" && metadata.daysRemaining !== undefined) {
+    return `SSL · expiring in ${metadata.daysRemaining}d`;
+  }
+  if (metadata.daysRemaining !== undefined) {
+    return `SSL · ${metadata.daysRemaining}d remaining`;
+  }
+  return "SSL · valid";
+}
+
 export function buildStatusResponse(
   monitorName: string,
   targets: Target[],
@@ -77,8 +118,13 @@ export function buildStatusResponse(
 
   const lines = enabledTargets.map((target) => {
     const state = stateStore.getState(target.id);
-    const emoji = statusEmoji(state);
-    const detail = target.type === "host" ? formatHostLine(state) : formatCheckLine(state, now);
+    const emoji = statusEmoji(target, state);
+    const detail =
+      target.type === "host"
+        ? formatHostLine(state)
+        : target.type === "ssl"
+          ? formatSslLine(state)
+          : formatCheckLine(state, now);
     return `${emoji} ${target.name}\n${detail}`;
   });
 

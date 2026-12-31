@@ -144,8 +144,8 @@ test("StateStore + PersistenceRepository recover DOWN state, downtime, and incid
       store1,
       {
         now: () => new Date(120_000),
-        onDelivered: (dedupKey, targetId, eventType, deliveredAt) =>
-          repo1.saveDeliveredAlertKey(dedupKey, targetId, eventType, deliveredAt),
+        onDelivered: (dedupKey, targetId, event, deliveredAt) =>
+          repo1.saveDeliveredAlertKey(dedupKey, targetId, event.type, deliveredAt),
       }
     );
 
@@ -196,8 +196,8 @@ test("StateStore + PersistenceRepository recover DOWN state, downtime, and incid
       store2,
       {
         now: () => new Date(300_000),
-        onDelivered: (dedupKey, targetId, eventType, deliveredAt) =>
-          repo2.saveDeliveredAlertKey(dedupKey, targetId, eventType, deliveredAt),
+        onDelivered: (dedupKey, targetId, event, deliveredAt) =>
+          repo2.saveDeliveredAlertKey(dedupKey, targetId, event.type, deliveredAt),
       }
     );
     delivery2.restoreDeliveredKeys(repo2.loadDeliveredAlertKeys());
@@ -375,8 +375,8 @@ test("AlertDeliveryService persists pending retries across restarts and avoids d
         now: () => new Date(10_000),
         onPendingChange: (lockKey, pending) => repo1.savePendingDelivery(lockKey, pending),
         onPendingDelete: (lockKey) => repo1.deletePendingDelivery(lockKey),
-        onDelivered: (dedupKey, targetId, eventType, deliveredAt) =>
-          repo1.saveDeliveredAlertKey(dedupKey, targetId, eventType, deliveredAt),
+        onDelivered: (dedupKey, targetId, event, deliveredAt) =>
+          repo1.saveDeliveredAlertKey(dedupKey, targetId, event.type, deliveredAt),
       }
     );
 
@@ -403,8 +403,8 @@ test("AlertDeliveryService persists pending retries across restarts and avoids d
         now: () => new Date(20_000),
         onPendingChange: (lockKey, pending) => repo2.savePendingDelivery(lockKey, pending),
         onPendingDelete: (lockKey) => repo2.deletePendingDelivery(lockKey),
-        onDelivered: (dedupKey, targetId, eventType, deliveredAt) =>
-          repo2.saveDeliveredAlertKey(dedupKey, targetId, eventType, deliveredAt),
+        onDelivered: (dedupKey, targetId, event, deliveredAt) =>
+          repo2.saveDeliveredAlertKey(dedupKey, targetId, event.type, deliveredAt),
       }
     );
     delivery2.restoreDeliveredKeys(repo2.loadDeliveredAlertKeys());

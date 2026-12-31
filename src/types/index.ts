@@ -18,6 +18,25 @@ export interface PendingLogSummary {
   lastMatchedAt: Date;
 }
 
+export type SslCondition = "valid" | "expiring_soon" | "expired" | "invalid" | "check_error";
+
+export interface SslCheckMetadata {
+  condition: SslCondition;
+  validFrom?: string;
+  validTo?: string;
+  daysRemaining?: number;
+  subject?: string;
+  issuer?: string;
+  authorized?: boolean;
+  authorizationError?: string;
+}
+
+export interface SslRecoveredAlertMetadata {
+  validTo?: string;
+  daysRemaining?: number;
+  previousCondition?: SslCondition;
+}
+
 export interface MonitorState {
   targetId: string;
   status: TargetStatus;
@@ -38,6 +57,8 @@ export interface MonitorState {
   checkErrorRecoveryPending?: boolean;
   checkErrorRecoveredDurationMs?: number;
   pendingLogSummary?: PendingLogSummary;
+  activeSslCondition?: SslCondition;
+  sslAlertSentAtByCondition?: Record<string, Date>;
 }
 
 export interface StateTransition {
@@ -54,7 +75,9 @@ export type AlertEventType =
   | "LOG_MATCH"
   | "HOST_THRESHOLD"
   | "CHECK_ERROR"
-  | "CHECK_RECOVERED";
+  | "CHECK_RECOVERED"
+  | "SSL_ALERT"
+  | "SSL_RECOVERED";
 
 export interface DownAlertMetadata {
   consecutiveFailures: number;
@@ -127,10 +150,22 @@ export interface CheckRecoveredAlertEvent extends AlertEventCommon {
   metadata: CheckRecoveredAlertMetadata;
 }
 
+export interface SslAlertEvent extends AlertEventCommon {
+  type: "SSL_ALERT";
+  metadata: SslCheckMetadata;
+}
+
+export interface SslRecoveredAlertEvent extends AlertEventCommon {
+  type: "SSL_RECOVERED";
+  metadata: SslRecoveredAlertMetadata;
+}
+
 export type AlertEvent =
   | DownAlertEvent
   | RecoveredAlertEvent
   | LogMatchAlertEvent
   | HostThresholdAlertEvent
   | CheckErrorAlertEvent
-  | CheckRecoveredAlertEvent;
+  | CheckRecoveredAlertEvent
+  | SslAlertEvent
+  | SslRecoveredAlertEvent;

@@ -6,6 +6,8 @@ import type {
   LogCheckMetadata,
   MonitorState,
   PendingLogSummary,
+  SslCheckMetadata,
+  SslCondition,
   StateTransition,
   TargetStatus,
 } from "../types/index.js";
@@ -44,6 +46,10 @@ export function isCheckExecutionError(target: Target, result: CheckResult): bool
   if (target.type === "host") {
     const metadata = result.metadata as HostCheckMetadata | undefined;
     return !hasAnyHostMetric(metadata);
+  }
+  if (target.type === "ssl") {
+    const metadata = result.metadata as SslCheckMetadata | undefined;
+    return metadata?.condition === "check_error";
   }
   return false;
 }
@@ -120,7 +126,12 @@ export class StateStore {
     return [...this.states.values()];
   }
 
-  recordAlertSent(targetId: string, sentAt: Date, eventType?: AlertEventType): void {
+  recordAlertSent(
+    targetId: string,
+    sentAt: Date,
+    eventType?: AlertEventType,
+    sslCondition?: SslCondition
+  ): void {
     const state = this.states.get(targetId);
     if (!state) {
       return;
@@ -148,11 +159,57 @@ export class StateStore {
       return;
     }
 
+    if (eventType === "SSL_ALERT") {
+      const updatedMap: Record<string, Date> = { ...(state.sslAlertSentAtByCondition ?? {}) };
+      if (sslCondition) {
+        updatedMap[sslCondition] = sentAt;
+      }
+      this.saveState({
+        ...state,
+        activeSslCondition: sslCondition ?? state.activeSslCondition,
+        sslAlertSentAtByCondition: updatedMap,
+        lastAlertAt: sentAt,
+      });
+      return;
+    }
+
+    if (eventType === "SSL_RECOVERED") {
+      this.saveState({
+        ...state,
+        activeSslCondition: undefined,
+      });
+      return;
+    }
+
     if (eventType === "RECOVERED") {
       return;
     }
 
     this.saveState({ ...state, lastAlertAt: sentAt });
+  }
+
+  clearActiveSslCondition(targetId: string): void {
+    const state = this.states.get(targetId);
+    if (!state || state.activeSslCondition === undefined) {
+      return;
+    }
+    this.saveState({ ...state, activeSslCondition: undefined });
+  }
+
+  restoreSslAlertMarkers(
+    targetId: string,
+    activeCondition: SslCondition | undefined,
+    sentAtByCondition: Record<string, Date>
+  ): void {
+    const existing = this.states.get(targetId) ?? createInitialState(targetId);
+    this.states.set(targetId, {
+      ...existing,
+      activeSslCondition: activeCondition ?? existing.activeSslCondition,
+      sslAlertSentAtByCondition: {
+        ...(existing.sslAlertSentAtByCondition ?? {}),
+        ...sentAtByCondition,
+      },
+    });
   }
 
   clearCheckErrorRecoveryPending(targetId: string): void {
@@ -250,6 +307,8 @@ export class StateStore {
       checkErrorRecoveryPending: recoveredFromAlertedCheckError,
       checkErrorRecoveredDurationMs,
       pendingLogSummary: previous.pendingLogSummary,
+      activeSslCondition: previous.activeSslCondition,
+      sslAlertSentAtByCondition: previous.sslAlertSentAtByCondition,
     };
 
     this.saveState(next);

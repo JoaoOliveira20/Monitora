@@ -21,6 +21,7 @@ test("config/targets.example.json demonstrates every supported target type", () 
   assert.ok(types.has("http"), "expected an http example target");
   assert.ok(types.has("log"), "expected a log example target");
   assert.ok(types.has("host"), "expected a host example target");
+  assert.ok(types.has("ssl"), "expected an ssl example target");
 });
 
 test("config/targets.example.json keeps every example target disabled", () => {

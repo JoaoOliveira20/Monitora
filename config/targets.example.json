@@ -47,6 +47,16 @@
       "memoryThresholdPercent": 90,
       "diskThresholdPercent": 90,
       "discordWebhookEnv": "DISCORD_WEBHOOK_MAIN"
+    },
+    {
+      "id": "example-ssl-certificate",
+      "name": "Example SSL Certificate",
+      "type": "ssl",
+      "enabled": false,
+      "public": true,
+      "url": "https://example.com",
+      "warnDaysBeforeExpiry": 14,
+      "discordWebhookEnv": "DISCORD_WEBHOOK_MAIN"
     }
   ]
 }

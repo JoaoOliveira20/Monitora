@@ -1,7 +1,7 @@
 import type { Target } from "../config/schema.js";
 import type { StateStore } from "../monitoring/state-store.js";
 import type { DailyUptimeBucket, IncidentRecord, PersistenceRepository } from "../storage/repository.js";
-import type { MonitorState } from "../types/index.js";
+import type { MonitorState, SslCheckMetadata } from "../types/index.js";
 
 export type PublicOverallStatus = "operational" | "degraded" | "outage" | "unknown";
 export type PublicServiceStatus = "operational" | "degraded" | "outage" | "unknown";
@@ -80,7 +80,7 @@ export function isTargetPublic(target: Target): boolean {
   if (target.public !== undefined) {
     return target.public;
   }
-  return target.type === "http" && target.urlEnv === undefined;
+  return (target.type === "http" || target.type === "ssl") && target.urlEnv === undefined;
 }
 
 function mapCategory(target: Target): PublicServiceCategory {
@@ -91,18 +91,32 @@ function mapCategory(target: Target): PublicServiceCategory {
       return "system";
     case "log":
       return "log";
+    case "ssl":
+      return "certificate";
   }
 }
 
-function mapServiceStatus(state: MonitorState | undefined): PublicServiceStatus {
+function mapServiceStatus(target: Target, state: MonitorState | undefined): PublicServiceStatus {
   if (!state) {
     return "unknown";
   }
-  if (state.status === "DOWN") {
-    return "outage";
-  }
   if (state.checkError !== undefined) {
     return "degraded";
+  }
+  if (target.type === "ssl") {
+    const sslMeta = state.lastMetadata as SslCheckMetadata | undefined;
+    if (sslMeta?.condition === "expired" || sslMeta?.condition === "invalid") {
+      return "outage";
+    }
+    if (sslMeta?.condition === "expiring_soon") {
+      return "degraded";
+    }
+    if (sslMeta?.condition === "valid") {
+      return "operational";
+    }
+  }
+  if (state.status === "DOWN") {
+    return "outage";
   }
   if (state.status === "UP") {
     return state.consecutiveFailures > 0 ? "degraded" : "operational";
@@ -155,6 +169,11 @@ function sanitizeIncidentSummary(target: Target, incident: IncidentRecord): stri
       ? "Resource threshold exceeded on monitored service"
       : "Resource utilization returned to normal levels";
   }
+  if (target.type === "ssl") {
+    return incident.status === "open"
+      ? "SSL certificate attention required"
+      : "SSL certificate issue resolved";
+  }
   return incident.status === "open"
     ? "Service disruption detected"
     : "Service disruption resolved";
@@ -194,7 +213,7 @@ export function buildPublicStatusPayload(
       id: target.id,
       name: target.name,
       category: mapCategory(target),
-      status: mapServiceStatus(state),
+      status: mapServiceStatus(target, state),
       lastCheckedAt: state?.lastCheckedAt ? state.lastCheckedAt.toISOString() : null,
       lastLatencyMs: state?.lastLatencyMs ?? null,
       uptime: {

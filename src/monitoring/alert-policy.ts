@@ -6,6 +6,7 @@ import type {
   LogCheckMetadata,
   MonitorState,
   PendingLogSummary,
+  SslCheckMetadata,
   StateTransition,
 } from "../types/index.js";
 import { formatDuration } from "../utils/format.js";
@@ -253,6 +254,74 @@ function evaluateHostAlert(
   return undefined;
 }
 
+const SSL_DAILY_ALERT_INTERVAL_MS = 24 * 60 * 60 * 1000;
+
+function buildSslAlertEvent(target: Target, metadata: SslCheckMetadata, result: CheckResult, now: Date): AlertEvent {
+  const detail = result.error ?? `SSL certificate condition: ${metadata.condition}`;
+  return {
+    type: "SSL_ALERT",
+    targetId: target.id,
+    targetName: target.name,
+    occurredAt: now,
+    message: `${target.name}: ${detail}`,
+    metadata,
+  };
+}
+
+function buildSslRecoveredEvent(
+  target: Target,
+  state: MonitorState,
+  metadata: SslCheckMetadata,
+  now: Date
+): AlertEvent {
+  const expirySuffix =
+    metadata.daysRemaining !== undefined
+      ? ` (valid for ${metadata.daysRemaining} day(s))`
+      : metadata.validTo
+        ? ` (valid until ${metadata.validTo.slice(0, 10)})`
+        : "";
+
+  return {
+    type: "SSL_RECOVERED",
+    targetId: target.id,
+    targetName: target.name,
+    occurredAt: now,
+    message: `${target.name} SSL certificate is valid again${expirySuffix}`,
+    metadata: {
+      validTo: metadata.validTo,
+      daysRemaining: metadata.daysRemaining,
+      previousCondition: state.activeSslCondition,
+    },
+  };
+}
+
+function evaluateSslAlert(
+  target: Target,
+  state: MonitorState,
+  result: CheckResult<SslCheckMetadata>,
+  now: Date
+): AlertEvent | undefined {
+  const condition = result.metadata.condition;
+
+  if (condition === "valid") {
+    if (state.activeSslCondition && state.activeSslCondition !== "valid") {
+      return buildSslRecoveredEvent(target, state, result.metadata, now);
+    }
+    return undefined;
+  }
+
+  if (condition === "check_error") {
+    return undefined;
+  }
+
+  const lastSentAt = state.sslAlertSentAtByCondition?.[condition];
+  if (lastSentAt && now.getTime() - lastSentAt.getTime() < SSL_DAILY_ALERT_INTERVAL_MS) {
+    return undefined;
+  }
+
+  return buildSslAlertEvent(target, result.metadata, result, now);
+}
+
 export function evaluateAlerts(
   target: Target,
   state: MonitorState,
@@ -283,6 +352,14 @@ export function evaluateAlerts(
     const hostEvent = evaluateHostAlert(target, state, transition, result as CheckResult<HostCheckMetadata>, now);
     if (hostEvent) {
       events.push(hostEvent);
+    }
+    return events;
+  }
+
+  if (target.type === "ssl") {
+    const sslEvent = evaluateSslAlert(target, state, result as CheckResult<SslCheckMetadata>, now);
+    if (sslEvent) {
+      events.push(sslEvent);
     }
     return events;
   }

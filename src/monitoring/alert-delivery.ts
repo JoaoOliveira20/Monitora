@@ -31,7 +31,7 @@ export interface AlertDeliveryOptions {
   onError?: (targetId: string, message: string) => void;
   onPendingChange?: (lockKey: string, delivery: PendingDelivery) => void;
   onPendingDelete?: (lockKey: string) => void;
-  onDelivered?: (dedupKey: string, targetId: string, eventType: AlertEventType, deliveredAt: Date) => void;
+  onDelivered?: (dedupKey: string, targetId: string, event: AlertEvent, deliveredAt: Date) => void;
 }
 
 const DEFAULT_MAX_ATTEMPTS = 4;
@@ -47,6 +47,8 @@ const SUPERSEDED_EVENT_TYPES: Partial<Record<AlertEventType, AlertEventType[]>> 
   HOST_THRESHOLD: ["RECOVERED"],
   CHECK_RECOVERED: ["CHECK_ERROR"],
   CHECK_ERROR: ["CHECK_RECOVERED"],
+  SSL_RECOVERED: ["SSL_ALERT"],
+  SSL_ALERT: ["SSL_RECOVERED"],
 };
 
 async function defaultSleep(ms: number, signal: AbortSignal): Promise<void> {
@@ -57,8 +59,19 @@ export function buildAlertDedupKey(event: AlertEvent): string {
   return `${event.targetId}:${event.type}:${event.occurredAt.getTime()}`;
 }
 
-function buildActiveLockKey(targetId: string, eventType: AlertEventType): string {
+function buildActiveLockKey(targetId: string, eventType: AlertEventType, sslCondition?: string): string {
+  if (eventType === "SSL_ALERT" && sslCondition) {
+    return `${targetId}:${eventType}:${sslCondition}`;
+  }
   return `${targetId}:${eventType}`;
+}
+
+function buildEventLockKey(event: AlertEvent): string {
+  return buildActiveLockKey(
+    event.targetId,
+    event.type,
+    event.type === "SSL_ALERT" ? event.metadata.condition : undefined
+  );
 }
 
 export class AlertDeliveryService {
@@ -76,7 +89,7 @@ export class AlertDeliveryService {
   private readonly onDelivered?: (
     dedupKey: string,
     targetId: string,
-    eventType: AlertEventType,
+    event: AlertEvent,
     deliveredAt: Date
   ) => void;
 
@@ -128,7 +141,7 @@ export class AlertDeliveryService {
   restorePendingDeliveries(deliveries: PendingDelivery[]): void {
     for (const delivery of deliveries) {
       if (!this.deliveredKeys.has(delivery.dedupKey)) {
-        const lockKey = buildActiveLockKey(delivery.targetId, delivery.event.type);
+        const lockKey = buildEventLockKey(delivery.event);
         this.pendingDeliveries.set(lockKey, delivery);
       }
     }
@@ -150,10 +163,10 @@ export class AlertDeliveryService {
       return Promise.resolve("aborted");
     }
 
-    this.cancelSupersededPending(target.id, event.type);
+    this.cancelSupersededPending(target.id, event);
 
     const dedupKey = buildAlertDedupKey(event);
-    const lockKey = buildActiveLockKey(target.id, event.type);
+    const lockKey = buildEventLockKey(event);
 
     if (this.deliveredKeys.has(dedupKey) || this.activeLockKeys.has(lockKey) || this.pendingDeliveries.has(lockKey)) {
       return Promise.resolve("deduplicated");
@@ -210,8 +223,22 @@ export class AlertDeliveryService {
     await Promise.race([waitAll, timeout]);
   }
 
-  private cancelSupersededPending(targetId: string, eventType: AlertEventType): void {
-    const supersededTypes = SUPERSEDED_EVENT_TYPES[eventType];
+  private cancelSupersededPending(targetId: string, event: AlertEvent): void {
+    if (event.type === "SSL_RECOVERED") {
+      const prefix = `${targetId}:SSL_ALERT`;
+      for (const lockKey of [...this.pendingDeliveries.keys()]) {
+        if (lockKey === prefix || lockKey.startsWith(`${prefix}:`)) {
+          this.removePending(lockKey);
+        }
+      }
+      return;
+    }
+
+    if (event.type === "SSL_ALERT" && (event.metadata.condition === "expired" || event.metadata.condition === "invalid")) {
+      this.removePending(buildActiveLockKey(targetId, "SSL_ALERT", "expiring_soon"));
+    }
+
+    const supersededTypes = SUPERSEDED_EVENT_TYPES[event.type];
     if (!supersededTypes) {
       return;
     }
@@ -286,8 +313,9 @@ export class AlertDeliveryService {
           const deliveredAt = this.nowFn();
           this.removePending(lockKey);
           this.rememberDeliveredKey(dedupKey);
-          this.onDelivered?.(dedupKey, target.id, event.type, deliveredAt);
-          this.stateStore.recordAlertSent(target.id, deliveredAt, event.type);
+          this.onDelivered?.(dedupKey, target.id, event, deliveredAt);
+          const sslCondition = event.type === "SSL_ALERT" ? event.metadata.condition : undefined;
+          this.stateStore.recordAlertSent(target.id, deliveredAt, event.type, sslCondition);
           return "delivered";
         }
 

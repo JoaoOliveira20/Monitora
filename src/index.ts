@@ -22,7 +22,7 @@ import { isCheckExecutionError, StateStore } from "./monitoring/state-store.js";
 import { openSqliteDatabase, type OpenedDatabase } from "./storage/database.js";
 import { DEFAULT_HISTORY_RETENTION_DAYS, PersistenceRepository } from "./storage/repository.js";
 import { HostMonitor } from "./system/host-metrics.js";
-import type { AlertEvent, CheckResult, LogCheckMetadata } from "./types/index.js";
+import type { AlertEvent, CheckResult, LogCheckMetadata, SslCheckMetadata, SslCondition } from "./types/index.js";
 
 const RETRY_POLL_INTERVAL_MS = 5_000;
 const PRUNE_INTERVAL_MS = 6 * 60 * 60 * 1000;
@@ -164,7 +164,14 @@ export function processCheckResult(
   if (repository) {
     runSafePersistenceWrite(`check_history:${target.id}`, () => {
       repository.recordCheckHistory(result, isCheckExecutionError(target, result));
-      if (target.type !== "log") {
+      if (target.type === "ssl") {
+        const sslMeta = result.metadata as SslCheckMetadata | undefined;
+        if (sslMeta?.condition === "expired" || sslMeta?.condition === "invalid") {
+          repository.openIncident(target.id, state.firstFailureAt ?? result.checkedAt, result.error);
+        } else if (sslMeta?.condition === "valid") {
+          repository.resolveIncident(target.id, result.checkedAt, transition?.downtimeMs);
+        }
+      } else if (target.type !== "log") {
         if (transition?.newStatus === "DOWN") {
           repository.openIncident(target.id, state.firstFailureAt ?? transition.occurredAt, state.lastError);
         } else if (transition?.previousStatus === "DOWN" && transition.newStatus === "UP") {
@@ -199,6 +206,14 @@ export function processCheckResult(
   for (const event of events) {
     if (event.type === "CHECK_RECOVERED") {
       stateStore.clearCheckErrorRecoveryPending(target.id);
+    }
+    if (event.type === "SSL_RECOVERED") {
+      stateStore.clearActiveSslCondition(target.id);
+      if (repository) {
+        runSafePersistenceWrite(`ssl_active_clear:${target.id}`, () => {
+          repository.deleteAlertMarker(`ssl:${target.id}:active`);
+        });
+      }
     }
     void alertDelivery.deliver(target, event).catch((error) => {
       console.error(`unexpected alert delivery error for target "${target.id}": ${getErrorMessage(error)}`);
@@ -244,6 +259,53 @@ async function maybeStartDiscordBot(
   }
 }
 
+export function hydrateSslMarkersIntoStateStore(stateStore: StateStore, repository: PersistenceRepository): void {
+  const markers = repository.loadAllAlertMarkers();
+  const byTarget = new Map<string, { active?: SslCondition; sentByCondition: Record<string, Date> }>();
+
+  for (const marker of markers) {
+    if (!marker.markerKey.startsWith("ssl:")) {
+      continue;
+    }
+    const parts = marker.markerKey.split(":");
+    const suffix = parts[parts.length - 1];
+    const entry = byTarget.get(marker.targetId) ?? { sentByCondition: {} };
+
+    if (suffix === "active") {
+      const meta = marker.metadata as { condition?: SslCondition } | undefined;
+      if (meta?.condition) {
+        entry.active = meta.condition;
+      }
+    } else if (suffix) {
+      entry.sentByCondition[suffix] = marker.lastSentAt;
+    }
+    byTarget.set(marker.targetId, entry);
+  }
+
+  for (const [targetId, info] of byTarget.entries()) {
+    stateStore.restoreSslAlertMarkers(targetId, info.active, info.sentByCondition);
+  }
+}
+
+export function persistDeliveredSslMarker(
+  repository: PersistenceRepository,
+  targetId: string,
+  event: AlertEvent,
+  deliveredAt: Date
+): void {
+  if (event.type === "SSL_ALERT") {
+    repository.saveAlertMarker(`ssl:${targetId}:${event.metadata.condition}`, targetId, deliveredAt, {
+      daysRemaining: event.metadata.daysRemaining,
+      validTo: event.metadata.validTo,
+    });
+    repository.saveAlertMarker(`ssl:${targetId}:active`, targetId, deliveredAt, {
+      condition: event.metadata.condition,
+    });
+  } else if (event.type === "SSL_RECOVERED") {
+    repository.deleteAlertMarker(`ssl:${targetId}:active`);
+  }
+}
+
 async function startMonitoring(
   monitorName: string,
   config: MonitoraConfig,
@@ -272,6 +334,7 @@ async function startMonitoring(
       });
     },
   });
+  hydrateSslMarkersIntoStateStore(stateStore, repository);
 
   const logMonitor = new LogMonitor({
     initialStates: repository.loadAllLogReadStates(),
@@ -306,9 +369,10 @@ async function startMonitoring(
         repository.deletePendingDelivery(lockKey);
       });
     },
-    onDelivered: (dedupKey, targetId, eventType, deliveredAt) => {
+    onDelivered: (dedupKey, targetId, event, deliveredAt) => {
       runSafePersistenceWrite(`delivered_key:${dedupKey}`, () => {
-        repository.saveDeliveredAlertKey(dedupKey, targetId, eventType, deliveredAt);
+        repository.saveDeliveredAlertKey(dedupKey, targetId, event.type, deliveredAt);
+        persistDeliveredSslMarker(repository, targetId, event, deliveredAt);
       });
     },
   });

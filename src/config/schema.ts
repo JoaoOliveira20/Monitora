@@ -5,7 +5,7 @@ export class ConfigValidationError extends Error {
   }
 }
 
-export type TargetType = "http" | "log" | "host";
+export type TargetType = "http" | "log" | "host" | "ssl";
 
 export interface TargetDefaults {
   intervalSeconds: number;
@@ -51,7 +51,14 @@ export interface HostTarget extends TargetCommon {
   diskThresholdPercent?: number;
 }
 
-export type Target = HttpTarget | LogTarget | HostTarget;
+export interface SslTarget extends TargetCommon {
+  type: "ssl";
+  url?: string;
+  urlEnv?: string;
+  warnDaysBeforeExpiry: number;
+}
+
+export type Target = HttpTarget | LogTarget | HostTarget | SslTarget;
 
 export interface MonitoraConfig {
   version: number;
@@ -244,11 +251,50 @@ function parseHostTarget(record: JsonRecord, common: TargetCommon, context: stri
   };
 }
 
+function requireHttpsUrlString(value: string, context: string): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(value);
+  } catch {
+    throw new ConfigValidationError(`${context} must be a valid URL`);
+  }
+  if (parsed.protocol !== "https:") {
+    throw new ConfigValidationError(`${context} must use the https:// protocol`);
+  }
+  return value;
+}
+
+function parseSslTarget(record: JsonRecord, common: TargetCommon, context: string): SslTarget {
+  const url = optionalString(record.url, `${context}.url`);
+  const urlEnv = optionalString(record.urlEnv, `${context}.urlEnv`);
+
+  if (!url && !urlEnv) {
+    throw new ConfigValidationError(`${context} must define either "url" or "urlEnv"`);
+  }
+  if (url && urlEnv) {
+    throw new ConfigValidationError(`${context} must not define both "url" and "urlEnv"`);
+  }
+  if (url) {
+    requireHttpsUrlString(url, `${context}.url`);
+  }
+
+  const warnDaysBeforeExpiry = resolvePositiveIntegerWithDefault(
+    record.warnDaysBeforeExpiry,
+    14,
+    `${context}.warnDaysBeforeExpiry`
+  );
+  if (warnDaysBeforeExpiry > 365) {
+    throw new ConfigValidationError(`${context}.warnDaysBeforeExpiry must be less than or equal to 365`);
+  }
+
+  return { ...common, type: "ssl", url, urlEnv, warnDaysBeforeExpiry };
+}
+
 function parseTarget(raw: unknown, defaults: TargetDefaults, index: number): Target {
   const context = `targets[${index}]`;
   const record = asRecord(raw, context);
   const type = requireString(record.type, `${context}.type`);
-  const defaultPublic = type === "http" && record.urlEnv === undefined;
+  const defaultPublic = (type === "http" || type === "ssl") && record.urlEnv === undefined;
   const common = parseTargetCommon(record, defaults, defaultPublic, context);
 
   switch (type) {
@@ -258,8 +304,10 @@ function parseTarget(raw: unknown, defaults: TargetDefaults, index: number): Tar
       return parseLogTarget(record, common, context);
     case "host":
       return parseHostTarget(record, common, context);
+    case "ssl":
+      return parseSslTarget(record, common, context);
     default:
-      throw new ConfigValidationError(`${context}.type must be one of "http", "log", "host", got "${type}"`);
+      throw new ConfigValidationError(`${context}.type must be one of "http", "log", "host", "ssl", got "${type}"`);
   }
 }
 

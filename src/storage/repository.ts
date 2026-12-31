@@ -232,6 +232,34 @@ function deserializeAlertEvent(raw: string): AlertEvent | undefined {
           durationMs: typeof rawMeta.durationMs === "number" ? rawMeta.durationMs : undefined,
         },
       };
+    case "SSL_ALERT":
+      return {
+        ...base,
+        type: "SSL_ALERT",
+        metadata: {
+          condition: String(rawMeta.condition ?? "invalid") as "valid" | "expiring_soon" | "expired" | "invalid" | "check_error",
+          validFrom: typeof rawMeta.validFrom === "string" ? rawMeta.validFrom : undefined,
+          validTo: typeof rawMeta.validTo === "string" ? rawMeta.validTo : undefined,
+          daysRemaining: typeof rawMeta.daysRemaining === "number" ? rawMeta.daysRemaining : undefined,
+          subject: typeof rawMeta.subject === "string" ? rawMeta.subject : undefined,
+          issuer: typeof rawMeta.issuer === "string" ? rawMeta.issuer : undefined,
+          authorized: typeof rawMeta.authorized === "boolean" ? rawMeta.authorized : undefined,
+          authorizationError: typeof rawMeta.authorizationError === "string" ? rawMeta.authorizationError : undefined,
+        },
+      };
+    case "SSL_RECOVERED":
+      return {
+        ...base,
+        type: "SSL_RECOVERED",
+        metadata: {
+          validTo: typeof rawMeta.validTo === "string" ? rawMeta.validTo : undefined,
+          daysRemaining: typeof rawMeta.daysRemaining === "number" ? rawMeta.daysRemaining : undefined,
+          previousCondition:
+            typeof rawMeta.previousCondition === "string"
+              ? (rawMeta.previousCondition as "valid" | "expiring_soon" | "expired" | "invalid" | "check_error")
+              : undefined,
+        },
+      };
     default:
       return undefined;
   }
@@ -749,6 +777,20 @@ export class PersistenceRepository {
       lastSentAt: new Date(Number(row.last_sent_at)),
       metadata: safeJsonParse<unknown>(row.metadata_json),
     };
+  }
+
+  loadAllAlertMarkers(): TargetAlertMarker[] {
+    const rows = this.db.prepare("SELECT * FROM target_alert_markers").all() as Record<string, unknown>[];
+    return rows.map((row) => ({
+      markerKey: String(row.marker_key),
+      targetId: String(row.target_id),
+      lastSentAt: new Date(Number(row.last_sent_at)),
+      metadata: safeJsonParse<unknown>(row.metadata_json),
+    }));
+  }
+
+  deleteAlertMarker(markerKey: string): void {
+    this.db.prepare("DELETE FROM target_alert_markers WHERE marker_key = ?").run(markerKey);
   }
 
   savePausedTarget(targetId: string, paused: boolean, pausedAt?: Date, pausedBy?: string): void {

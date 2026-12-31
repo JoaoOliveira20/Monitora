@@ -20,7 +20,7 @@ Edite os dois com seus valores reais (webhooks, tokens, os serviços que você q
 | Arquivo | Versionado? | O que é |
 |---|---|---|
 | `.env.example` | **Sim**, público | Lista todas as variáveis de ambiente suportadas, com valores vazios/fictícios e comentários explicando cada uma. |
-| `config/targets.example.json` | **Sim**, público | Exemplo válido (contra o schema real do projeto) demonstrando os três tipos de target suportados (`http`, `log`, `host`). Todos os targets vêm desativados (`enabled: false`) — é só um modelo pra copiar e adaptar. |
+| `config/targets.example.json` | **Sim**, público | Exemplo válido (contra o schema real do projeto) demonstrando os quatro tipos de target suportados (`http`, `log`, `host`, `ssl`). Todos os targets vêm desativados (`enabled: false`) — é só um modelo pra copiar e adaptar. |
 | `.env` | **Não**, local | Seus segredos reais (tokens, webhooks). Já está no `.gitignore`. |
 | `config/targets.json` | **Não**, local | Os serviços que você está monitorando de verdade — pode conter domínios internos, URLs específicas da sua infraestrutura, etc. Está no `.gitignore`. |
 
@@ -37,7 +37,7 @@ Essa separação existe justamente para que `config/targets.json` pudesse, em te
 
 ## Criando sua própria configuração
 
-Depois de copiar `config/targets.example.json` para `config/targets.json`, edite a lista de `targets`: adicione um objeto por serviço que você quer monitorar (`type: "http"`, `"log"` ou `"host"`), removendo os exemplos que não fizerem sentido pra você e ajustando `id`, `name`, `url`/`path`/`metricsUrl` conforme o tipo. O `config/targets.example.json` já mostra a forma válida de cada tipo — use como modelo. A referência completa de cada campo (obrigatório vs. opcional, o que cada um faz) está no README, seção [`config/targets.json`](../README.md#configtargetsjson).
+Depois de copiar `config/targets.example.json` para `config/targets.json`, edite a lista de `targets`: adicione um objeto por serviço que você quer monitorar (`type: "http"`, `"log"`, `"host"` ou `"ssl"`), removendo os exemplos que não fizerem sentido pra você e ajustando `id`, `name`, `url`/`path`/`metricsUrl` conforme o tipo. O `config/targets.example.json` já mostra a forma válida de cada tipo — use como modelo. A referência completa de cada campo (obrigatório vs. opcional, o que cada um faz) está no README, seção [`config/targets.json`](../README.md#configtargetsjson).
 
 Depois de editar `config/targets.json` com o container já rodando, é preciso `docker compose restart monitor` — o arquivo só é lido na inicialização, não recarrega sozinho como o código em `src/`.
 
@@ -53,7 +53,16 @@ O Monitora persiste estado dos alvos, histórico de checagens, incidentes, posi�
 - `HTTP_PORT`: quando definida (1–65535), habilita a API HTTP somente leitura (`/health`, `/api/status`, `/api/services/:id/latency`, `/api/incidents`) e a página pública de status (`/`). Quando vazia fora do Docker, o serviço continua headless.
 - `HTTP_HOST`: interface de bind (padrão `127.0.0.1` localmente e `0.0.0.0` dentro do container Docker com publicação restrita a `127.0.0.1` no Compose).
 - `HTTP_TRUST_PROXY`: defina como `true` apenas se o Monitora estiver atrás de um reverse proxy confiável (Nginx/Caddy/Traefik) para resolução do IP no rate limit.
-- Campo `public` por target em `config/targets.json`: opcional (`true` por padrão para `http`, `false` por padrão para `log` e `host`). A API pública nunca expõe URLs internas, linhas de log, erros detalhados, stack traces ou variáveis de ambiente.
+- Campo `public` por target em `config/targets.json`: opcional (`true` por padrão para `http` e `ssl` sem `urlEnv`, `false` por padrão para `log`, `host` e alvos que usam `urlEnv`). A API pública nunca expõe URLs internas, linhas de log, erros detalhados, stack traces ou variáveis de ambiente.
+
+## Monitoramento de Certificados SSL (`type: "ssl"`)
+
+Alvos do tipo `"ssl"` monitoram certificados TLS de endpoints `https://` (`url` ou `urlEnv`):
+
+- `warnDaysBeforeExpiry`: antecedência em dias (1–365, padrão `14`) para alertar antes do vencimento.
+- Envia no máximo 1 alerta por dia por alvo e condição (`expiring_soon`, `expired`, `invalid`), com estado persistido no SQLite para evitar duplicação após reinicializações.
+- Falhas de conexão TLS ou indisponibilidade do servidor geram `CHECK_ERROR`, diferenciando erros de verificação de problemas reais no certificado.
+- A renovação/regularização do certificado dispara automaticamente um alerta `SSL_RECOVERED`.
 
 ## Regra de manutenção dos arquivos de exemplo
 

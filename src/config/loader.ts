@@ -44,7 +44,7 @@ function requireEnvVariable(variableName: string, targetId: string, field: strin
 function validateEnabledTargetEnvironment(target: Target): void {
   requireEnvVariable(target.discordWebhookEnv, target.id, "discordWebhookEnv");
 
-  if (target.type === "http" && target.urlEnv) {
+  if ((target.type === "http" || target.type === "ssl") && target.urlEnv) {
     requireEnvVariable(target.urlEnv, target.id, "urlEnv");
   }
 }
