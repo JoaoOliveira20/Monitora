@@ -10,10 +10,18 @@ export interface ConfigReloadResult {
   error?: string;
 }
 
+export interface ConfigReloaderDiagnostics {
+  status: "watching" | "unavailable";
+  configPath: string;
+  lastReloadAt: string | null;
+  lastReloadError: string | null;
+}
+
 export interface ConfigReloaderOptions {
   configPath: string;
   initialConfig: MonitoraConfig;
   debounceMs?: number;
+  getValidIntegrationIds?: () => ReadonlySet<string>;
   onReload: (config: MonitoraConfig) => void;
   onError?: (errorMessage: string) => void;
 }
@@ -26,6 +34,8 @@ export class ConfigReloader {
   private readonly debounceMs: number;
   private currentConfig: MonitoraConfig;
   private lastSerialized: string;
+  private lastReloadAt: Date | null = null;
+  private lastReloadError: string | null = null;
   private watcher: FSWatcher | undefined;
   private debounceTimer: NodeJS.Timeout | undefined;
   private stopped = false;
@@ -42,6 +52,22 @@ export class ConfigReloader {
     return this.currentConfig;
   }
 
+  syncAppliedConfig(config: MonitoraConfig): void {
+    this.currentConfig = config;
+    this.lastSerialized = JSON.stringify(config);
+    this.lastReloadAt = new Date();
+    this.lastReloadError = null;
+  }
+
+  getDiagnostics(): ConfigReloaderDiagnostics {
+    return {
+      status: this.watcher && !this.stopped ? "watching" : "unavailable",
+      configPath: this.configPath,
+      lastReloadAt: this.lastReloadAt ? this.lastReloadAt.toISOString() : null,
+      lastReloadError: this.lastReloadError,
+    };
+  }
+
   start(): void {
     if (this.watcher || this.stopped) {
       return;
@@ -56,9 +82,9 @@ export class ConfigReloader {
     });
 
     this.watcher.on("error", (error) => {
-      this.options.onError?.(
-        `configuration watcher error: ${error instanceof Error ? error.message : String(error)}`
-      );
+      const message = `configuration watcher error: ${error instanceof Error ? error.message : String(error)}`;
+      this.lastReloadError = message;
+      this.options.onError?.(message);
     });
   }
 
@@ -69,15 +95,21 @@ export class ConfigReloader {
 
     let nextConfig: MonitoraConfig;
     try {
-      nextConfig = loadTargetsConfig(this.configPath);
+      const validIntegrationIds = this.options.getValidIntegrationIds?.();
+      nextConfig = loadTargetsConfig(
+        this.configPath,
+        validIntegrationIds ? { validIntegrationIds } : undefined
+      );
     } catch (error) {
       const errorMessage = error instanceof Error ? error.message : String(error);
+      this.lastReloadError = errorMessage;
       this.options.onError?.(`configuration reload rejected, keeping previous config: ${errorMessage}`);
       return { reloaded: false, error: errorMessage };
     }
 
     const nextSerialized = JSON.stringify(nextConfig);
     if (nextSerialized === this.lastSerialized) {
+      this.lastReloadError = null;
       return { reloaded: false, config: this.currentConfig };
     }
 
@@ -85,12 +117,15 @@ export class ConfigReloader {
       this.options.onReload(nextConfig);
     } catch (error) {
       const errorMessage = error instanceof Error ? error.message : String(error);
+      this.lastReloadError = errorMessage;
       this.options.onError?.(`configuration apply failed, keeping previous config: ${errorMessage}`);
       return { reloaded: false, error: errorMessage };
     }
 
     this.currentConfig = nextConfig;
     this.lastSerialized = nextSerialized;
+    this.lastReloadAt = new Date();
+    this.lastReloadError = null;
     return { reloaded: true, config: nextConfig };
   }
 

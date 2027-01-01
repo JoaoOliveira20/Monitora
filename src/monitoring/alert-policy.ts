@@ -322,21 +322,31 @@ function evaluateSslAlert(
   return buildSslAlertEvent(target, result.metadata, result, now);
 }
 
+export interface AlertPolicyPreferences {
+  muteCheckErrors?: boolean;
+}
+
 export function evaluateAlerts(
   target: Target,
   state: MonitorState,
   transition: StateTransition | undefined,
   result: CheckResult,
-  now: Date
+  now: Date,
+  preferences?: AlertPolicyPreferences
 ): AlertEvent[] {
+  const muteCheckErrors = preferences?.muteCheckErrors === true;
+
   if (isCheckExecutionError(target, result)) {
+    if (muteCheckErrors) {
+      return [];
+    }
     const checkErrorEvent = evaluateCheckErrorAlert(target, state, result, now);
     return checkErrorEvent ? [checkErrorEvent] : [];
   }
 
   const events: AlertEvent[] = [];
 
-  if (state.checkErrorRecoveryPending) {
+  if (state.checkErrorRecoveryPending && !muteCheckErrors) {
     events.push(buildCheckRecoveredEvent(target, state, now));
   }
 
@@ -385,7 +395,8 @@ export function evaluateAlert(
   state: MonitorState,
   transition: StateTransition | undefined,
   result: CheckResult,
-  now: Date
+  now: Date,
+  preferences?: AlertPolicyPreferences
 ): AlertEvent | undefined {
-  return evaluateAlerts(target, state, transition, result, now)[0];
+  return evaluateAlerts(target, state, transition, result, now, preferences)[0];
 }

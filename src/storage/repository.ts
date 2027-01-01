@@ -63,10 +63,187 @@ export interface PruneResult {
   deletedCheckHistory: number;
   deletedDeliveredKeys: number;
   deletedIncidents: number;
+  deletedNotifications: number;
+  deletedLogs: number;
+}
+
+export type IntegrationType = "discord_webhook" | "telegram" | "discord_bot";
+
+export interface StoredIntegrationRecord {
+  id: string;
+  type: IntegrationType;
+  name: string;
+  enabled: boolean;
+  config: Record<string, unknown>;
+  secretPayload?: string;
+  secretHint?: string;
+  lastTestedAt?: Date;
+  lastTestOk?: boolean;
+  lastTestError?: string;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+export interface UpsertIntegrationInput {
+  id: string;
+  type: IntegrationType;
+  name: string;
+  enabled: boolean;
+  config: Record<string, unknown>;
+  secretPayload?: string | null;
+  secretHint?: string | null;
+}
+
+export type NotificationDeliveryStatus = "sent" | "failed" | "retrying" | "test_ok" | "test_failed";
+
+export interface NotificationHistoryEntry {
+  id: number;
+  targetId?: string;
+  integrationId?: string;
+  channelName: string;
+  eventType: string;
+  status: NotificationDeliveryStatus;
+  message: string;
+  error?: string;
+  attempts: number;
+  createdAt: Date;
+}
+
+export interface RecordNotificationHistoryInput {
+  targetId?: string;
+  integrationId?: string;
+  channelName: string;
+  eventType: string;
+  status: NotificationDeliveryStatus;
+  message: string;
+  error?: string;
+  attempts?: number;
+  createdAt?: Date;
+}
+
+export interface NotificationHistoryQuery {
+  targetId?: string;
+  channel?: string;
+  status?: string;
+  limit: number;
+  offset: number;
+}
+
+export type OperationalLogLevel = "info" | "warn" | "error" | "audit";
+
+export interface OperationalLogRecord {
+  id: number;
+  timestamp: Date;
+  level: OperationalLogLevel;
+  category: string;
+  targetId?: string;
+  message: string;
+  details?: Record<string, unknown>;
+}
+
+export interface InsertOperationalLogInput {
+  timestamp?: Date;
+  level: OperationalLogLevel;
+  category: string;
+  targetId?: string;
+  message: string;
+  details?: Record<string, unknown>;
+}
+
+export interface OperationalLogQuery {
+  level?: OperationalLogLevel;
+  category?: string;
+  targetId?: string;
+  q?: string;
+  limit: number;
+  beforeId?: number;
+}
+
+export interface AdminAuditLogRecord {
+  id: number;
+  occurredAt: Date;
+  action: string;
+  resourceId?: string;
+  clientIp?: string;
+  outcome: "ok" | "denied" | "error";
+  detail?: string;
+}
+
+export interface RecordAdminAuditLogInput {
+  occurredAt?: Date;
+  action: string;
+  resourceId?: string;
+  clientIp?: string;
+  outcome: "ok" | "denied" | "error";
+  detail?: string;
+}
+
+export interface IncidentsQuery {
+  status?: "all" | "open" | "resolved";
+  targetId?: string;
+  targetIds?: string[];
+  fromMs?: number;
+  toMs?: number;
+  limit: number;
+  offset: number;
+}
+
+export interface CheckHistoryQuery {
+  targetId?: string;
+  status?: "all" | "ok" | "fail" | "check_error";
+  fromMs?: number;
+  toMs?: number;
+  limit: number;
+  offset: number;
+}
+
+export interface RangeCheckStats {
+  totalChecks: number;
+  successfulChecks: number;
+  failedChecks: number;
+  checkErrorCount: number;
+  uptimePercent: number | null;
+  avgLatencyMs: number | null;
+  minLatencyMs: number | null;
+  maxLatencyMs: number | null;
+  p95LatencyMs: number | null;
+}
+
+export interface HostMetricPoint {
+  checkedAt: Date;
+  cpuPercent: number | null;
+  memoryPercent: number | null;
+  diskPercent: number | null;
+}
+
+export interface DailyAggregatedPoint {
+  dayStartMs: number;
+  date: string;
+  totalChecks: number;
+  successfulChecks: number;
+  uptimePercent: number | null;
+  avgLatencyMs: number | null;
+}
+
+export interface PeriodSummary {
+  uptimePercent: number | null;
+  avgLatencyMs: number | null;
+  totalChecks: number;
+  failedChecks: number;
+  checkErrorCount: number;
+  incidentCount: number;
+  totalDowntimeMs: number;
+  mttrMs: number | null;
+}
+
+export interface TableRowCounts {
+  checkHistoryCount: number;
+  incidentsCount: number;
 }
 
 export const DEFAULT_HISTORY_RETENTION_DAYS = 35;
 const MIN_INCIDENT_RETENTION_DAYS = 90;
+const MAX_OPERATIONAL_LOG_ROWS = 20_000;
 const MS_PER_DAY = 86_400_000;
 
 function toEpochMs(date: Date | undefined): number | null {
@@ -904,6 +1081,8 @@ export class PersistenceRepository {
     let deletedCheckHistory = 0;
     let deletedDeliveredKeys = 0;
     let deletedIncidents = 0;
+    let deletedNotifications = 0;
+    let deletedLogs = 0;
 
     this.db.exec("BEGIN IMMEDIATE");
     try {
@@ -920,6 +1099,18 @@ export class PersistenceRepository {
         .run(incidentCutoffMs);
       deletedIncidents = Number(incidentsResult.changes);
 
+      const notificationsResult = this.db
+        .prepare("DELETE FROM notification_history WHERE created_at < ?")
+        .run(historyCutoffMs);
+      deletedNotifications = Number(notificationsResult.changes);
+
+      const logsAgeResult = this.db
+        .prepare("DELETE FROM operational_logs WHERE timestamp < ?")
+        .run(historyCutoffMs);
+      deletedLogs = Number(logsAgeResult.changes);
+
+      deletedLogs += this.pruneOperationalLogsCapInternal(MAX_OPERATIONAL_LOG_ROWS);
+
       this.db.exec("COMMIT");
     } catch (error) {
       try {
@@ -929,6 +1120,807 @@ export class PersistenceRepository {
       throw error;
     }
 
-    return { deletedCheckHistory, deletedDeliveredKeys, deletedIncidents };
+    return {
+      deletedCheckHistory,
+      deletedDeliveredKeys,
+      deletedIncidents,
+      deletedNotifications,
+      deletedLogs,
+    };
+  }
+
+  getAppSetting<T>(key: string): T | undefined {
+    const row = this.db
+      .prepare("SELECT value_json FROM app_settings WHERE key = ?")
+      .get(key) as { value_json?: string } | undefined;
+    return safeJsonParse<T>(row?.value_json);
+  }
+
+  getAllAppSettings(): Record<string, unknown> {
+    const rows = this.db
+      .prepare("SELECT key, value_json FROM app_settings ORDER BY key ASC")
+      .all() as Array<{ key?: string; value_json?: string }>;
+    const result: Record<string, unknown> = {};
+    for (const row of rows) {
+      if (typeof row.key === "string") {
+        result[row.key] = safeJsonParse<unknown>(row.value_json);
+      }
+    }
+    return result;
+  }
+
+  saveAppSetting(key: string, value: unknown, now: Date = new Date()): void {
+    this.db
+      .prepare(
+        `INSERT INTO app_settings (key, value_json, updated_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT(key) DO UPDATE SET
+           value_json = excluded.value_json,
+           updated_at = excluded.updated_at`
+      )
+      .run(key, JSON.stringify(value), now.getTime());
+  }
+
+  listIntegrations(type?: IntegrationType): StoredIntegrationRecord[] {
+    const rows = (
+      type
+        ? this.db
+            .prepare("SELECT * FROM integrations WHERE type = ? ORDER BY created_at ASC, name ASC")
+            .all(type)
+        : this.db.prepare("SELECT * FROM integrations ORDER BY created_at ASC, name ASC").all()
+    ) as Record<string, unknown>[];
+
+    return rows.map((row) => this.mapIntegrationRow(row));
+  }
+
+  getIntegrationById(id: string): StoredIntegrationRecord | undefined {
+    const row = this.db
+      .prepare("SELECT * FROM integrations WHERE id = ?")
+      .get(id) as Record<string, unknown> | undefined;
+    return row ? this.mapIntegrationRow(row) : undefined;
+  }
+
+  upsertIntegration(input: UpsertIntegrationInput, now: Date = new Date()): StoredIntegrationRecord {
+    const existing = this.getIntegrationById(input.id);
+    const nowMs = now.getTime();
+    const createdAtMs = existing ? existing.createdAt.getTime() : nowMs;
+    const secretPayload =
+      input.secretPayload === undefined ? (existing?.secretPayload ?? null) : input.secretPayload;
+    const secretHint = input.secretHint === undefined ? (existing?.secretHint ?? null) : input.secretHint;
+
+    this.db
+      .prepare(
+        `INSERT INTO integrations (
+          id, type, name, enabled, config_json, secret_payload, secret_hint, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+          type = excluded.type,
+          name = excluded.name,
+          enabled = excluded.enabled,
+          config_json = excluded.config_json,
+          secret_payload = excluded.secret_payload,
+          secret_hint = excluded.secret_hint,
+          updated_at = excluded.updated_at`
+      )
+      .run(
+        input.id,
+        input.type,
+        input.name,
+        input.enabled ? 1 : 0,
+        JSON.stringify(input.config),
+        secretPayload,
+        secretHint,
+        createdAtMs,
+        nowMs
+      );
+
+    return this.getIntegrationById(input.id)!;
+  }
+
+  updateIntegrationTestResult(
+    id: string,
+    ok: boolean,
+    error: string | null,
+    testedAt: Date = new Date()
+  ): void {
+    this.db
+      .prepare(
+        `UPDATE integrations
+         SET last_tested_at = ?, last_test_ok = ?, last_test_error = ?, updated_at = ?
+         WHERE id = ?`
+      )
+      .run(testedAt.getTime(), ok ? 1 : 0, error, testedAt.getTime(), id);
+  }
+
+  deleteIntegration(id: string): boolean {
+    const result = this.db.prepare("DELETE FROM integrations WHERE id = ?").run(id);
+    return Number(result.changes) > 0;
+  }
+
+  recordNotificationHistory(input: RecordNotificationHistoryInput): number {
+    const createdAtMs = (input.createdAt ?? new Date()).getTime();
+    const result = this.db
+      .prepare(
+        `INSERT INTO notification_history (
+          target_id, integration_id, channel_name, event_type, status, message, error, attempts, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        input.targetId ?? null,
+        input.integrationId ?? null,
+        input.channelName,
+        input.eventType,
+        input.status,
+        input.message,
+        input.error ?? null,
+        Math.max(1, Math.floor(input.attempts ?? 1)),
+        createdAtMs
+      );
+    return Number(result.lastInsertRowid);
+  }
+
+  queryNotificationHistory(query: NotificationHistoryQuery): {
+    total: number;
+    items: NotificationHistoryEntry[];
+  } {
+    const conditions: string[] = [];
+    const params: Array<string | number | null> = [];
+
+    if (query.targetId) {
+      conditions.push("target_id = ?");
+      params.push(query.targetId);
+    }
+    if (query.channel) {
+      conditions.push("channel_name = ?");
+      params.push(query.channel);
+    }
+    if (query.status) {
+      conditions.push("status = ?");
+      params.push(query.status);
+    }
+
+    const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
+    const countRow = this.db
+      .prepare(`SELECT COUNT(*) AS total FROM notification_history ${whereClause}`)
+      .get(...params) as { total?: number } | undefined;
+    const total = Number(countRow?.total ?? 0);
+
+    const safeLimit = Math.max(1, Math.min(500, Math.floor(query.limit)));
+    const safeOffset = Math.max(0, Math.floor(query.offset));
+
+    const rows = this.db
+      .prepare(
+        `SELECT id, target_id, integration_id, channel_name, event_type, status, message, error, attempts, created_at
+         FROM notification_history
+         ${whereClause}
+         ORDER BY created_at DESC, id DESC
+         LIMIT ? OFFSET ?`
+      )
+      .all(...params, safeLimit, safeOffset) as Record<string, unknown>[];
+
+    const items: NotificationHistoryEntry[] = rows.map((row) => ({
+      id: Number(row.id),
+      targetId: typeof row.target_id === "string" ? row.target_id : undefined,
+      integrationId: typeof row.integration_id === "string" ? row.integration_id : undefined,
+      channelName: String(row.channel_name),
+      eventType: String(row.event_type),
+      status: String(row.status) as NotificationDeliveryStatus,
+      message: String(row.message),
+      error: typeof row.error === "string" ? row.error : undefined,
+      attempts: Number(row.attempts ?? 1),
+      createdAt: new Date(Number(row.created_at)),
+    }));
+
+    return { total, items };
+  }
+
+  insertOperationalLog(input: InsertOperationalLogInput): number {
+    const timestampMs = (input.timestamp ?? new Date()).getTime();
+    const result = this.db
+      .prepare(
+        `INSERT INTO operational_logs (timestamp, level, category, target_id, message, details_json)
+         VALUES (?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        timestampMs,
+        input.level,
+        input.category,
+        input.targetId ?? null,
+        input.message,
+        safeJsonStringify(input.details)
+      );
+    return Number(result.lastInsertRowid);
+  }
+
+  queryOperationalLogs(query: OperationalLogQuery): OperationalLogRecord[] {
+    const conditions: string[] = [];
+    const params: Array<string | number | null> = [];
+
+    if (query.level) {
+      conditions.push("level = ?");
+      params.push(query.level);
+    }
+    if (query.category) {
+      conditions.push("category = ?");
+      params.push(query.category);
+    }
+    if (query.targetId) {
+      conditions.push("target_id = ?");
+      params.push(query.targetId);
+    }
+    if (query.beforeId !== undefined) {
+      conditions.push("id < ?");
+      params.push(query.beforeId);
+    }
+    if (query.q && query.q.trim().length > 0) {
+      const pattern = `%${query.q.trim().toLowerCase()}%`;
+      conditions.push("(LOWER(message) LIKE ? OR LOWER(category) LIKE ? OR LOWER(COALESCE(target_id, '')) LIKE ?)");
+      params.push(pattern, pattern, pattern);
+    }
+
+    const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
+    const safeLimit = Math.max(1, Math.min(500, Math.floor(query.limit)));
+
+    const rows = this.db
+      .prepare(
+        `SELECT id, timestamp, level, category, target_id, message, details_json
+         FROM operational_logs
+         ${whereClause}
+         ORDER BY id DESC
+         LIMIT ?`
+      )
+      .all(...params, safeLimit) as Record<string, unknown>[];
+
+    return rows.map((row) => ({
+      id: Number(row.id),
+      timestamp: new Date(Number(row.timestamp)),
+      level: String(row.level) as OperationalLogLevel,
+      category: String(row.category),
+      targetId: typeof row.target_id === "string" ? row.target_id : undefined,
+      message: String(row.message),
+      details: safeJsonParse<Record<string, unknown>>(row.details_json),
+    }));
+  }
+
+  pruneOperationalLogsCap(maxRows: number): number {
+    return this.pruneOperationalLogsCapInternal(maxRows);
+  }
+
+  recordAdminAuditLog(input: RecordAdminAuditLogInput): number {
+    const occurredAtMs = (input.occurredAt ?? new Date()).getTime();
+    const result = this.db
+      .prepare(
+        `INSERT INTO admin_audit_logs (occurred_at, action, resource_id, client_ip, outcome, detail)
+         VALUES (?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        occurredAtMs,
+        input.action,
+        input.resourceId ?? null,
+        input.clientIp ?? null,
+        input.outcome,
+        input.detail ?? null
+      );
+    return Number(result.lastInsertRowid);
+  }
+
+  queryAdminAuditLogs(limit: number = 100): AdminAuditLogRecord[] {
+    const safeLimit = Math.max(1, Math.min(500, Math.floor(limit)));
+    const rows = this.db
+      .prepare(
+        `SELECT id, occurred_at, action, resource_id, client_ip, outcome, detail
+         FROM admin_audit_logs
+         ORDER BY occurred_at DESC, id DESC
+         LIMIT ?`
+      )
+      .all(safeLimit) as Record<string, unknown>[];
+
+    return rows.map((row) => ({
+      id: Number(row.id),
+      occurredAt: new Date(Number(row.occurred_at)),
+      action: String(row.action),
+      resourceId: typeof row.resource_id === "string" ? row.resource_id : undefined,
+      clientIp: typeof row.client_ip === "string" ? row.client_ip : undefined,
+      outcome:
+        row.outcome === "denied" ? "denied" : row.outcome === "error" ? "error" : "ok",
+      detail: typeof row.detail === "string" ? row.detail : undefined,
+    }));
+  }
+
+  queryIncidents(query: IncidentsQuery): {
+    items: IncidentRecord[];
+    total: number;
+    openCount: number;
+  } {
+    if (query.targetIds !== undefined && query.targetIds.length === 0) {
+      return { items: [], total: 0, openCount: 0 };
+    }
+
+    const baseConditions: string[] = [];
+    const baseParams: Array<string | number | null> = [];
+
+    if (query.targetId) {
+      baseConditions.push("target_id = ?");
+      baseParams.push(query.targetId);
+    }
+    if (query.targetIds && query.targetIds.length > 0) {
+      const placeholders = query.targetIds.map(() => "?").join(", ");
+      baseConditions.push(`target_id IN (${placeholders})`);
+      baseParams.push(...query.targetIds);
+    }
+    if (query.fromMs !== undefined) {
+      baseConditions.push("started_at >= ?");
+      baseParams.push(query.fromMs);
+    }
+    if (query.toMs !== undefined) {
+      baseConditions.push("started_at <= ?");
+      baseParams.push(query.toMs);
+    }
+
+    const openConditions = [...baseConditions, "status = 'open'"];
+    const openWhere = `WHERE ${openConditions.join(" AND ")}`;
+    const openRow = this.db
+      .prepare(`SELECT COUNT(*) AS total FROM incidents ${openWhere}`)
+      .get(...baseParams) as { total?: number } | undefined;
+    const openCount = Number(openRow?.total ?? 0);
+
+    const filteredConditions = [...baseConditions];
+    const filteredParams = [...baseParams];
+    if (query.status === "open" || query.status === "resolved") {
+      filteredConditions.push("status = ?");
+      filteredParams.push(query.status);
+    }
+
+    const whereClause = filteredConditions.length > 0 ? `WHERE ${filteredConditions.join(" AND ")}` : "";
+    const countRow = this.db
+      .prepare(`SELECT COUNT(*) AS total FROM incidents ${whereClause}`)
+      .get(...filteredParams) as { total?: number } | undefined;
+    const total = Number(countRow?.total ?? 0);
+
+    const safeLimit = Math.max(1, Math.min(500, Math.floor(query.limit)));
+    const safeOffset = Math.max(0, Math.floor(query.offset));
+
+    const rows = this.db
+      .prepare(
+        `SELECT id, target_id, status, started_at, resolved_at, downtime_ms, error
+         FROM incidents
+         ${whereClause}
+         ORDER BY started_at DESC, id DESC
+         LIMIT ? OFFSET ?`
+      )
+      .all(...filteredParams, safeLimit, safeOffset) as Record<string, unknown>[];
+
+    const items = rows.map((row) => this.mapIncidentRow(row));
+    return { items, total, openCount };
+  }
+
+  getIncidentById(id: number): IncidentRecord | undefined {
+    const row = this.db
+      .prepare(
+        `SELECT id, target_id, status, started_at, resolved_at, downtime_ms, error
+         FROM incidents
+         WHERE id = ?`
+      )
+      .get(id) as Record<string, unknown> | undefined;
+    return row ? this.mapIncidentRow(row) : undefined;
+  }
+
+  queryCheckHistory(query: CheckHistoryQuery): {
+    items: CheckHistoryRecord[];
+    total: number;
+  } {
+    const conditions: string[] = [];
+    const params: Array<string | number | null> = [];
+
+    if (query.targetId) {
+      conditions.push("target_id = ?");
+      params.push(query.targetId);
+    }
+    if (query.status === "ok") {
+      conditions.push("is_check_error = 0 AND success = 1");
+    } else if (query.status === "fail") {
+      conditions.push("is_check_error = 0 AND success = 0");
+    } else if (query.status === "check_error") {
+      conditions.push("is_check_error = 1");
+    }
+    if (query.fromMs !== undefined) {
+      conditions.push("checked_at >= ?");
+      params.push(query.fromMs);
+    }
+    if (query.toMs !== undefined) {
+      conditions.push("checked_at <= ?");
+      params.push(query.toMs);
+    }
+
+    const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
+    const countRow = this.db
+      .prepare(`SELECT COUNT(*) AS total FROM check_history ${whereClause}`)
+      .get(...params) as { total?: number } | undefined;
+    const total = Number(countRow?.total ?? 0);
+
+    const safeLimit = Math.max(1, Math.min(500, Math.floor(query.limit)));
+    const safeOffset = Math.max(0, Math.floor(query.offset));
+
+    const rows = this.db
+      .prepare(
+        `SELECT id, target_id, success, is_check_error, checked_at, duration_ms, error, metadata_json
+         FROM check_history
+         ${whereClause}
+         ORDER BY checked_at DESC, id DESC
+         LIMIT ? OFFSET ?`
+      )
+      .all(...params, safeLimit, safeOffset) as Record<string, unknown>[];
+
+    const items: CheckHistoryRecord[] = rows.map((row) => ({
+      id: Number(row.id),
+      targetId: String(row.target_id),
+      success: row.success === 1,
+      isCheckError: row.is_check_error === 1,
+      checkedAt: new Date(Number(row.checked_at)),
+      durationMs: Number(row.duration_ms),
+      error: typeof row.error === "string" ? row.error : undefined,
+      metadata: safeJsonParse<unknown>(row.metadata_json),
+    }));
+
+    return { items, total };
+  }
+
+  getCheckStatsForRange(targetId: string, fromMs: number, toMs: number): RangeCheckStats {
+    const row = this.db
+      .prepare(
+        `SELECT
+           COALESCE(SUM(CASE WHEN is_check_error = 0 THEN 1 ELSE 0 END), 0) AS total_checks,
+           COALESCE(SUM(CASE WHEN is_check_error = 0 AND success = 1 THEN 1 ELSE 0 END), 0) AS successful_checks,
+           COALESCE(SUM(CASE WHEN is_check_error = 0 AND success = 0 THEN 1 ELSE 0 END), 0) AS failed_checks,
+           COALESCE(SUM(CASE WHEN is_check_error = 1 THEN 1 ELSE 0 END), 0) AS check_error_count,
+           AVG(CASE WHEN is_check_error = 0 THEN duration_ms ELSE NULL END) AS avg_latency_ms,
+           MIN(CASE WHEN is_check_error = 0 THEN duration_ms ELSE NULL END) AS min_latency_ms,
+           MAX(CASE WHEN is_check_error = 0 THEN duration_ms ELSE NULL END) AS max_latency_ms
+         FROM check_history
+         WHERE target_id = ? AND checked_at >= ? AND checked_at <= ?`
+      )
+      .get(targetId, fromMs, toMs) as Record<string, unknown> | undefined;
+
+    const totalChecks = Number(row?.total_checks ?? 0);
+    const successfulChecks = Number(row?.successful_checks ?? 0);
+    const failedChecks = Number(row?.failed_checks ?? 0);
+    const checkErrorCount = Number(row?.check_error_count ?? 0);
+    const uptimePercent = totalChecks > 0 ? Number(((successfulChecks / totalChecks) * 100).toFixed(2)) : null;
+    const avgLatencyMs = typeof row?.avg_latency_ms === "number" ? Math.round(row.avg_latency_ms) : null;
+    const minLatencyMs = typeof row?.min_latency_ms === "number" ? Math.round(row.min_latency_ms) : null;
+    const maxLatencyMs = typeof row?.max_latency_ms === "number" ? Math.round(row.max_latency_ms) : null;
+
+    let p95LatencyMs: number | null = null;
+    if (totalChecks > 0) {
+      const p95Offset = Math.max(0, Math.min(totalChecks - 1, Math.ceil(totalChecks * 0.95) - 1));
+      const p95Row = this.db
+        .prepare(
+          `SELECT duration_ms
+           FROM check_history
+           WHERE target_id = ? AND checked_at >= ? AND checked_at <= ? AND is_check_error = 0
+           ORDER BY duration_ms ASC
+           LIMIT 1 OFFSET ?`
+        )
+        .get(targetId, fromMs, toMs, p95Offset) as { duration_ms?: number } | undefined;
+      p95LatencyMs = typeof p95Row?.duration_ms === "number" ? Math.round(p95Row.duration_ms) : null;
+    }
+
+    return {
+      totalChecks,
+      successfulChecks,
+      failedChecks,
+      checkErrorCount,
+      uptimePercent,
+      avgLatencyMs,
+      minLatencyMs,
+      maxLatencyMs,
+      p95LatencyMs,
+    };
+  }
+
+  getHostMetricsSeries(
+    targetId: string,
+    since: Date,
+    maxPoints: number = 120,
+    now: Date = new Date()
+  ): HostMetricPoint[] {
+    const safeMax = Math.max(1, Math.min(500, Math.floor(maxPoints)));
+    const sinceMs = since.getTime();
+    const nowMs = Math.max(sinceMs + 1, now.getTime());
+
+    const rows = this.db
+      .prepare(
+        `SELECT checked_at, metadata_json
+         FROM check_history
+         WHERE target_id = ? AND checked_at >= ? AND checked_at <= ? AND is_check_error = 0
+         ORDER BY checked_at ASC`
+      )
+      .all(targetId, sinceMs, nowMs) as Array<{ checked_at?: number; metadata_json?: string }>;
+
+    if (rows.length === 0) {
+      return [];
+    }
+
+    const extractPoint = (row: { checked_at?: number; metadata_json?: string }): HostMetricPoint => {
+      const meta = safeJsonParse<Record<string, unknown>>(row.metadata_json);
+      return {
+        checkedAt: new Date(Number(row.checked_at)),
+        cpuPercent: typeof meta?.cpuPercent === "number" ? Number(meta.cpuPercent.toFixed(2)) : null,
+        memoryPercent: typeof meta?.memoryPercent === "number" ? Number(meta.memoryPercent.toFixed(2)) : null,
+        diskPercent: typeof meta?.diskPercent === "number" ? Number(meta.diskPercent.toFixed(2)) : null,
+      };
+    };
+
+    if (rows.length <= safeMax) {
+      return rows.map(extractPoint);
+    }
+
+    const bucketWidthMs = Math.max(1, Math.ceil((nowMs - sinceMs) / safeMax));
+    const buckets = new Map<
+      number,
+      {
+        timestamps: number[];
+        cpu: number[];
+        memory: number[];
+        disk: number[];
+      }
+    >();
+
+    for (const row of rows) {
+      const checkedAtMs = Number(row.checked_at);
+      const bucketIndex = Math.min(safeMax - 1, Math.floor((checkedAtMs - sinceMs) / bucketWidthMs));
+      let bucket = buckets.get(bucketIndex);
+      if (!bucket) {
+        bucket = { timestamps: [], cpu: [], memory: [], disk: [] };
+        buckets.set(bucketIndex, bucket);
+      }
+      const point = extractPoint(row);
+      bucket.timestamps.push(checkedAtMs);
+      if (point.cpuPercent !== null) {
+        bucket.cpu.push(point.cpuPercent);
+      }
+      if (point.memoryPercent !== null) {
+        bucket.memory.push(point.memoryPercent);
+      }
+      if (point.diskPercent !== null) {
+        bucket.disk.push(point.diskPercent);
+      }
+    }
+
+    const averageNumbers = (values: number[]): number | null => {
+      if (values.length === 0) {
+        return null;
+      }
+      const sum = values.reduce((acc, current) => acc + current, 0);
+      return Number((sum / values.length).toFixed(2));
+    };
+
+    const sortedIndices = [...buckets.keys()].sort((left, right) => left - right);
+    return sortedIndices.map((index) => {
+      const bucket = buckets.get(index)!;
+      const avgTimestamp = Math.round(
+        bucket.timestamps.reduce((acc, current) => acc + current, 0) / bucket.timestamps.length
+      );
+      return {
+        checkedAt: new Date(avgTimestamp),
+        cpuPercent: averageNumbers(bucket.cpu),
+        memoryPercent: averageNumbers(bucket.memory),
+        diskPercent: averageNumbers(bucket.disk),
+      };
+    });
+  }
+
+  getDailyAggregatedSeries(
+    targetIds: string[],
+    days: number = 30,
+    now: Date = new Date()
+  ): DailyAggregatedPoint[] {
+    const safeDays = Math.max(1, Math.min(90, Math.floor(days)));
+    const todayUtcStartMs = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
+    const startMs = todayUtcStartMs - (safeDays - 1) * MS_PER_DAY;
+    const endExclusiveMs = todayUtcStartMs + MS_PER_DAY;
+
+    const byDay = new Map<
+      number,
+      { totalChecks: number; successfulChecks: number; avgLatencyMs: number | null }
+    >();
+
+    if (targetIds.length > 0) {
+      const placeholders = targetIds.map(() => "?").join(", ");
+      const rows = this.db
+        .prepare(
+          `SELECT
+             CAST((checked_at / 86400000) AS INTEGER) * 86400000 AS day_start_ms,
+             COUNT(*) AS total_checks,
+             COALESCE(SUM(CASE WHEN success = 1 THEN 1 ELSE 0 END), 0) AS successful_checks,
+             AVG(duration_ms) AS avg_latency_ms
+           FROM check_history
+           WHERE target_id IN (${placeholders}) AND checked_at >= ? AND checked_at < ? AND is_check_error = 0
+           GROUP BY day_start_ms
+           ORDER BY day_start_ms ASC`
+        )
+        .all(...targetIds, startMs, endExclusiveMs) as Record<string, unknown>[];
+
+      for (const row of rows) {
+        byDay.set(Number(row.day_start_ms), {
+          totalChecks: Number(row.total_checks ?? 0),
+          successfulChecks: Number(row.successful_checks ?? 0),
+          avgLatencyMs: typeof row.avg_latency_ms === "number" ? Math.round(row.avg_latency_ms) : null,
+        });
+      }
+    }
+
+    const series: DailyAggregatedPoint[] = [];
+    for (let index = 0; index < safeDays; index++) {
+      const dayStartMs = startMs + index * MS_PER_DAY;
+      const stats = byDay.get(dayStartMs);
+      const totalChecks = stats?.totalChecks ?? 0;
+      const successfulChecks = stats?.successfulChecks ?? 0;
+      series.push({
+        dayStartMs,
+        date: new Date(dayStartMs).toISOString().slice(0, 10),
+        totalChecks,
+        successfulChecks,
+        uptimePercent: totalChecks > 0 ? Number(((successfulChecks / totalChecks) * 100).toFixed(2)) : null,
+        avgLatencyMs: stats?.avgLatencyMs ?? null,
+      });
+    }
+
+    return series;
+  }
+
+  getPeriodSummary(targetIds: string[], fromMs: number, toMs: number): PeriodSummary {
+    if (targetIds.length === 0) {
+      return {
+        uptimePercent: null,
+        avgLatencyMs: null,
+        totalChecks: 0,
+        failedChecks: 0,
+        checkErrorCount: 0,
+        incidentCount: 0,
+        totalDowntimeMs: 0,
+        mttrMs: null,
+      };
+    }
+
+    const placeholders = targetIds.map(() => "?").join(", ");
+    const checkRow = this.db
+      .prepare(
+        `SELECT
+           COALESCE(SUM(CASE WHEN is_check_error = 0 THEN 1 ELSE 0 END), 0) AS total_checks,
+           COALESCE(SUM(CASE WHEN is_check_error = 0 AND success = 1 THEN 1 ELSE 0 END), 0) AS successful_checks,
+           COALESCE(SUM(CASE WHEN is_check_error = 0 AND success = 0 THEN 1 ELSE 0 END), 0) AS failed_checks,
+           COALESCE(SUM(CASE WHEN is_check_error = 1 THEN 1 ELSE 0 END), 0) AS check_error_count,
+           AVG(CASE WHEN is_check_error = 0 THEN duration_ms ELSE NULL END) AS avg_latency_ms
+         FROM check_history
+         WHERE target_id IN (${placeholders}) AND checked_at >= ? AND checked_at <= ?`
+      )
+      .get(...targetIds, fromMs, toMs) as Record<string, unknown> | undefined;
+
+    const totalChecks = Number(checkRow?.total_checks ?? 0);
+    const successfulChecks = Number(checkRow?.successful_checks ?? 0);
+    const failedChecks = Number(checkRow?.failed_checks ?? 0);
+    const checkErrorCount = Number(checkRow?.check_error_count ?? 0);
+    const uptimePercent = totalChecks > 0 ? Number(((successfulChecks / totalChecks) * 100).toFixed(2)) : null;
+    const avgLatencyMs = typeof checkRow?.avg_latency_ms === "number" ? Math.round(checkRow.avg_latency_ms) : null;
+
+    const incidentRows = this.db
+      .prepare(
+        `SELECT status, started_at, downtime_ms
+         FROM incidents
+         WHERE target_id IN (${placeholders}) AND started_at >= ? AND started_at <= ?`
+      )
+      .all(...targetIds, fromMs, toMs) as Array<{
+      status?: string;
+      started_at?: number;
+      downtime_ms?: number | null;
+    }>;
+
+    const incidentCount = incidentRows.length;
+    let totalDowntimeMs = 0;
+    let resolvedDowntimeSum = 0;
+    let resolvedCount = 0;
+
+    for (const row of incidentRows) {
+      if (row.status === "resolved" && typeof row.downtime_ms === "number") {
+        totalDowntimeMs += row.downtime_ms;
+        resolvedDowntimeSum += row.downtime_ms;
+        resolvedCount += 1;
+      } else if (row.status === "open" && typeof row.started_at === "number") {
+        totalDowntimeMs += Math.max(0, toMs - row.started_at);
+      }
+    }
+
+    const mttrMs = resolvedCount > 0 ? Math.round(resolvedDowntimeSum / resolvedCount) : null;
+
+    return {
+      uptimePercent,
+      avgLatencyMs,
+      totalChecks,
+      failedChecks,
+      checkErrorCount,
+      incidentCount,
+      totalDowntimeMs,
+      mttrMs,
+    };
+  }
+
+  getTableRowCounts(): TableRowCounts {
+    const checkRow = this.db.prepare("SELECT COUNT(*) AS total FROM check_history").get() as
+      | { total?: number }
+      | undefined;
+    const incidentRow = this.db.prepare("SELECT COUNT(*) AS total FROM incidents").get() as
+      | { total?: number }
+      | undefined;
+    return {
+      checkHistoryCount: Number(checkRow?.total ?? 0),
+      incidentsCount: Number(incidentRow?.total ?? 0),
+    };
+  }
+
+  deleteTargetHistory(targetId: string): void {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      this.db.prepare("DELETE FROM check_history WHERE target_id = ?").run(targetId);
+      this.db.prepare("DELETE FROM incidents WHERE target_id = ?").run(targetId);
+      this.db.prepare("DELETE FROM target_states WHERE target_id = ?").run(targetId);
+      this.db.prepare("DELETE FROM log_read_states WHERE target_id = ?").run(targetId);
+      this.db.prepare("DELETE FROM host_cpu_baselines WHERE target_id = ?").run(targetId);
+      this.db.prepare("DELETE FROM target_alert_markers WHERE target_id = ?").run(targetId);
+      this.db.prepare("DELETE FROM delivered_alert_keys WHERE target_id = ?").run(targetId);
+      this.db.prepare("DELETE FROM pending_alert_deliveries WHERE target_id = ?").run(targetId);
+      this.db.prepare("DELETE FROM notification_history WHERE target_id = ?").run(targetId);
+      this.db.exec("COMMIT");
+    } catch (error) {
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+      }
+      throw error;
+    }
+  }
+
+  private pruneOperationalLogsCapInternal(maxRows: number): number {
+    const safeCap = Math.max(1, Math.floor(maxRows));
+    const cutoffRow = this.db
+      .prepare("SELECT id FROM operational_logs ORDER BY id DESC LIMIT 1 OFFSET ?")
+      .get(safeCap) as { id?: number } | undefined;
+    if (typeof cutoffRow?.id !== "number") {
+      return 0;
+    }
+    const deleteResult = this.db
+      .prepare("DELETE FROM operational_logs WHERE id <= ?")
+      .run(cutoffRow.id);
+    return Number(deleteResult.changes);
+  }
+
+  private mapIntegrationRow(row: Record<string, unknown>): StoredIntegrationRecord {
+    const parsedConfig = safeJsonParse<Record<string, unknown>>(row.config_json);
+    return {
+      id: String(row.id),
+      type: String(row.type) as IntegrationType,
+      name: String(row.name),
+      enabled: row.enabled === 1,
+      config: parsedConfig && typeof parsedConfig === "object" && !Array.isArray(parsedConfig) ? parsedConfig : {},
+      secretPayload: typeof row.secret_payload === "string" ? row.secret_payload : undefined,
+      secretHint: typeof row.secret_hint === "string" ? row.secret_hint : undefined,
+      lastTestedAt: fromEpochMs(row.last_tested_at),
+      lastTestOk: typeof row.last_test_ok === "number" ? row.last_test_ok === 1 : undefined,
+      lastTestError: typeof row.last_test_error === "string" ? row.last_test_error : undefined,
+      createdAt: new Date(Number(row.created_at)),
+      updatedAt: new Date(Number(row.updated_at)),
+    };
+  }
+
+  private mapIncidentRow(row: Record<string, unknown>): IncidentRecord {
+    return {
+      id: Number(row.id),
+      targetId: String(row.target_id),
+      status: row.status === "open" ? "open" : "resolved",
+      startedAt: new Date(Number(row.started_at)),
+      resolvedAt: fromEpochMs(row.resolved_at),
+      downtimeMs: typeof row.downtime_ms === "number" ? row.downtime_ms : undefined,
+      error: typeof row.error === "string" ? row.error : undefined,
+    };
   }
 }

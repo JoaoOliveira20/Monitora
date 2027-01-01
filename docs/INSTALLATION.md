@@ -102,21 +102,25 @@ Then set `"path": "/var/log/monitored/my-app/app.log"` in `config/targets.json`.
 
 ## 4. Run Locally Without Docker
 
-Install dependencies cleanly from the lockfile and run the guided setup (if you have not done so yet):
+Install both backend and Web Panel dependencies cleanly from their lockfiles and run the guided setup (if you have not done so yet):
 
 ```bash
 npm ci
+npm --prefix web ci
 npm run setup
 ```
 
-Start Monitora in development or production mode — both scripts automatically load `.env` via Node.js's built-in `--env-file-if-exists=.env` flag (works identically on **Windows PowerShell**, **macOS**, and **Linux**):
+Start Monitora (backend + Web Panel) in a single command, or run production single-port mode — backend scripts automatically load `.env` via Node.js's built-in `--env-file-if-exists=.env` flag (works identically on **Windows PowerShell**, **macOS**, and **Linux**):
 
 ```bash
-# Development mode (auto-reloads on code edits and loads .env)
+# Development mode — starts backend (:3000) + Vite Web Panel (:5173/panel/) together
+npm run dev:all
+
+# Backend only in development mode
 npm run dev
 
-# Production build and execution (loads .env)
-npm run build
+# Production build (backend + Web Panel) and single-port execution (:3000/panel/ and :3000/status)
+npm run build:all
 npm start
 ```
 
@@ -151,4 +155,30 @@ Expected response:
 {"status":"ok","timestamp":"2026-01-01T00:00:00.000Z"}
 ```
 
-Open `http://127.0.0.1:3000` in your browser to view the public status page.
+Open `http://127.0.0.1:3000/status` in your browser to view the public status page, or `http://127.0.0.1:3000/panel/` (`http://127.0.0.1:5173/panel/` with `npm run dev:all`) to access the Monitora Web Control Panel.
+
+---
+
+## 6. Logging into the Web Control Panel
+
+On first startup without `MONITORA_ADMIN_TOKEN` set in `.env`, Monitora generates a random 64-character admin token in `data/.admin-token` (`/app/data/.admin-token` in Docker).
+
+- **Windows (PowerShell) — copy token directly to clipboard:**
+  ```powershell
+  (Get-Content data\.admin-token -Raw).Trim() | Set-Clipboard
+  ```
+  Or print it:
+  ```powershell
+  Get-Content data\.admin-token
+  ```
+- **macOS / Linux:**
+  ```bash
+  cat data/.admin-token
+  ```
+- **Docker Compose:**
+  ```bash
+  docker compose exec monitor cat /app/data/.admin-token
+  ```
+- **Custom fixed token (`.env`):** add `MONITORA_ADMIN_TOKEN` with at least 24 characters and restart Monitora.
+
+Open `/panel/`, paste the token into the login screen, and click **Entrar**. The session persists in an `HttpOnly`, `SameSite=Strict` cookie (8h idle / 24h max).

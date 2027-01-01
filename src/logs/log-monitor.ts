@@ -1,8 +1,10 @@
+import { constants as fsConstants } from "node:fs";
 import { open, type FileHandle } from "node:fs/promises";
 import { performance } from "node:perf_hooks";
 
 import type { LogTarget } from "../config/schema.js";
 import { redactSensitiveText } from "../notifications/types.js";
+import { validateLogFilePath } from "../security/path-guard.js";
 import type { CheckResult, LogCheckMetadata } from "../types/index.js";
 
 export type LogCheckResult = CheckResult<LogCheckMetadata>;
@@ -18,6 +20,9 @@ export interface LogReadState {
 export interface LogMonitorOptions {
   initialStates?: Map<string, LogReadState>;
   onStateChange?: (targetId: string, readState: LogReadState) => void;
+  allowedLogDirs?: string[];
+  protectedExactPaths?: string[];
+  enforceAllowedDirs?: boolean;
 }
 
 const MAX_MATCHED_LINE_LENGTH = 500;
@@ -52,6 +57,9 @@ function describeFileError(error: unknown): string {
   }
   if (code === "EISDIR") {
     return "log path is a directory, not a regular file";
+  }
+  if (code === "ELOOP") {
+    return "log path cannot be a symbolic link";
   }
   return "failed to read log file";
 }
@@ -140,10 +148,16 @@ export class LogMonitor {
   private readonly state: Map<string, LogReadState>;
   private readonly targetPaths = new Map<string, string>();
   private readonly onStateChange?: (targetId: string, readState: LogReadState) => void;
+  private readonly allowedLogDirs?: string[];
+  private readonly protectedExactPaths?: string[];
+  private readonly enforceAllowedDirs: boolean;
 
   constructor(options: LogMonitorOptions = {}) {
     this.state = new Map(options.initialStates);
     this.onStateChange = options.onStateChange;
+    this.allowedLogDirs = options.allowedLogDirs;
+    this.protectedExactPaths = options.protectedExactPaths;
+    this.enforceAllowedDirs = options.enforceAllowedDirs ?? false;
   }
 
   pruneTargets(activeIds: ReadonlySet<string>): void {
@@ -179,11 +193,29 @@ export class LogMonitor {
       metadata,
     });
 
+    const pathValidation = await validateLogFilePath(target.path, {
+      allowedDirs: this.allowedLogDirs,
+      protectedExactPaths: this.protectedExactPaths,
+      enforceAllowedDirs: this.enforceAllowedDirs,
+    });
+    if (!pathValidation.ok) {
+      return buildResult(false, pathValidation.error, { matchCount: 0 }, true);
+    }
+
+    const canonicalPath = pathValidation.canonicalPath;
     const previous = this.state.get(target.id);
 
     let handle: FileHandle;
     try {
-      handle = await open(target.path, "r");
+      if (this.enforceAllowedDirs && process.platform !== "win32") {
+        const flags =
+          fsConstants.O_RDONLY |
+          (fsConstants.O_NOFOLLOW ?? 0) |
+          (fsConstants.O_NONBLOCK ?? 0);
+        handle = await open(canonicalPath, flags);
+      } else {
+        handle = await open(canonicalPath, "r");
+      }
     } catch (error) {
       if (previous !== undefined && getErrnoCode(error) === "ENOENT") {
         this.saveState(target.id, { ...previous, wasMissing: true });
@@ -200,8 +232,8 @@ export class LogMonitor {
       const fileSize = Number(stats.size);
       const inode = stats.ino.toString();
       const previousPath = this.targetPaths.get(target.id);
-      const pathChanged = previousPath !== undefined && previousPath !== target.path;
-      this.targetPaths.set(target.id, target.path);
+      const pathChanged = previousPath !== undefined && previousPath !== canonicalPath;
+      this.targetPaths.set(target.id, canonicalPath);
 
       if (previous === undefined || pathChanged) {
         const fingerprint = await readTailFingerprint(handle, fileSize);

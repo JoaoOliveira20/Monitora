@@ -1,4 +1,4 @@
-import { chmodSync, mkdirSync } from "node:fs";
+import { chmodSync, mkdirSync, statSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
@@ -16,6 +16,44 @@ export interface OpenedDatabase {
   readonly path: string;
   readonly schemaVersion: number;
   close(): void;
+}
+
+export interface DatabaseStats {
+  path: string;
+  schemaVersion: number;
+  fileSizeBytes: number;
+  walMode: boolean;
+  ok: boolean;
+}
+
+export function getDatabaseStats(opened: OpenedDatabase): DatabaseStats {
+  let fileSizeBytes = 0;
+  if (opened.path !== ":memory:") {
+    try {
+      fileSizeBytes = statSync(opened.path).size;
+    } catch {
+      fileSizeBytes = 0;
+    }
+  }
+
+  let walMode = false;
+  let ok = false;
+  try {
+    const pingRow = opened.db.prepare("SELECT 1 AS ok").get() as { ok?: number } | undefined;
+    ok = pingRow?.ok === 1;
+    const journalRow = opened.db.prepare("PRAGMA journal_mode").get() as { journal_mode?: string } | undefined;
+    walMode = String(journalRow?.journal_mode ?? "").toLowerCase() === "wal";
+  } catch {
+    ok = false;
+  }
+
+  return {
+    path: opened.path,
+    schemaVersion: opened.schemaVersion,
+    fileSizeBytes,
+    walMode,
+    ok,
+  };
 }
 
 const DEFAULT_BUSY_TIMEOUT_MS = 5000;

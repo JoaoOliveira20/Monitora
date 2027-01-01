@@ -8,8 +8,12 @@
   },
   "scripts": {
     "setup": "tsx src/cli/setup.ts",
-    "dev": "tsx --env-file-if-exists=.env watch src/index.ts",
+    "dev": "tsx watch --env-file-if-exists=.env src/index.ts",
+    "dev:web": "npm --prefix web run dev",
+    "dev:all": "node scripts/dev-all.mjs",
     "build": "tsc -p tsconfig.build.json",
+    "build:web": "npm --prefix web run build",
+    "build:all": "npm run build && npm run build:web",
     "start": "node --env-file-if-exists=.env dist/index.js",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "test": "tsx --test \"tests/**/*.test.ts\""

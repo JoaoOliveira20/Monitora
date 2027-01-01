@@ -1,17 +1,20 @@
-# Public HTTP API Reference
+# HTTP API Reference (Public & Administrative)
 
-Monitora exposes a lightweight, read-only HTTP server using Node's native `node:http` module. It powers the built-in public status page and lets external consumers query public service status, uptime, latency, and incident history without exposing internal infrastructure details.
+Monitora runs a unified native `node:http` server serving:
+
+1. **Public Read-Only Surface (`/`, `/status`, `/health`, `/api/status`, `/api/incidents`, `/api/services/:id/latency`)**: strictly read-only (`GET`/`HEAD`) and sanitized.
+2. **Protected Administrative Surface (`/panel/*`, `/admin`, `/api/admin/*`)**: powers the Monitora Web Control Panel with local token + `HttpOnly` session authentication, CSRF/Origin/Host validation, AES-256-GCM encrypted integration secrets, and live Server-Sent Events (`/api/admin/events`). Disable completely by setting `MONITORA_ADMIN_ENABLED=false`.
 
 The HTTP server is optional. Set `HTTP_PORT` (1–65535) to enable it.
 
 ---
 
-## Security and Data Sanitization Guarantees
+## Public Surface Security and Data Sanitization Guarantees
 
-Because the status page and API are designed to be publicly accessible, Monitora enforces strict server-side sanitization:
+Because the status page and public API are designed to be publicly accessible, Monitora enforces strict server-side sanitization on public routes:
 
-- **Read-only surface**: Only `GET` and `HEAD` requests are accepted. Any other HTTP method returns `405 Method Not Allowed` with `Allow: GET, HEAD`.
-- **No administrative endpoints**: There are no endpoints to modify targets, trigger checks, reload configuration, or pause monitoring.
+- **Read-only public surface**: Public routes only accept `GET` and `HEAD`. Any other HTTP method returns `405 Method Not Allowed` with `Allow: GET, HEAD`.
+- **Isolated administrative surface**: Administrative mutations live exclusively under `/api/admin/*` and require valid authentication, Host allowlisting, Origin verification, and CSRF tokens (see [`docs/SECURITY.md`](SECURITY.md)).
 - **Public allowlist (`public` flag)**:
   - Disabled targets (`enabled: false`) are never exposed.
   - Targets of type `log`, `host`, or any target using `urlEnv` default to `public: false`.
@@ -216,3 +219,50 @@ All error responses return JSON with an `error` message and zero stack traces or
 | `414` | Request URL longer than 2048 characters |
 | `429` | Per-IP rate limit exceeded (`Retry-After` header included) |
 | `500` | Unexpected internal error (sanitized generic message) |
+
+---
+
+## Administrative API (`/api/admin/*`)
+
+All `/api/admin/*` endpoints return `Cache-Control: no-store, private`, enforce `Host` allowlisting, reject cross-origin requests, cap JSON bodies at 64 KiB, and return structured errors `{ "error": string, "code": ApiErrorCode, "details"?: Record<string, string[]> }`.
+
+Authentication uses either an `HttpOnly; SameSite=Strict; Path=/api/admin` session cookie (with `X-Monitora-CSRF` + matching `Origin` on all mutations) or `Authorization: Bearer <token>` (subject to the same brute-force lockout).
+
+| Group | Method & Path | Purpose |
+| --- | --- | --- |
+| **Auth** | `GET /api/admin/auth/me` | Check current admin session and retrieve in-memory CSRF token |
+| | `POST /api/admin/auth/login` | Validate admin token (`MONITORA_ADMIN_TOKEN` or `data/.admin-token`) and issue session cookie |
+| | `POST /api/admin/auth/logout` | Revoke session, clear cookie, and close active SSE streams for that session |
+| **Dashboard** | `GET /api/admin/overview` | Global counts, 24h/7d/30d uptime, target summaries, active/recent incidents, recent notifications, health summary |
+| **Services** | `GET /api/admin/services` | List targets (filter by `type`, `status`, `q`, `public`) + current `defaults` and `globalPaused` |
+| | `POST /api/admin/services` | Create and atomically persist target to `config/targets.json` with SSRF/path/schema validation |
+| | `GET /api/admin/services/:id` | Detailed target config, live state, uptime bars, recent checks, and related incidents |
+| | `PATCH /api/admin/services/:id` | Update target configuration atomically with rollback on error |
+| | `DELETE /api/admin/services/:id` | Delete target (optional `?purgeHistory=true`) |
+| | `POST /api/admin/services/:id/enable` / `disable` | Toggle `enabled` atomically |
+| | `POST /api/admin/services/:id/pause` / `resume` | Pause/resume via shared `MonitoringController` (synced with Discord Bot) |
+| | `POST /api/admin/services/:id/check` | Trigger manual immediate check (`dryRun` automatic on paused/disabled targets) |
+| | `GET /api/admin/services/:id/history` | Paginated check history and range latency stats (`min`, `avg`, `max`, `p95`) |
+| | `GET /api/admin/services/:id/metrics` | Latency series, daily uptime, and host resource series (`cpu`, `memory`, `disk`) |
+| **Control** | `POST /api/admin/monitoring/pause` / `resume` | Global monitoring pause/resume |
+| | `POST /api/admin/config/reload` | Trigger manual hot-reload of `config/targets.json` |
+| **Incidents** | `GET /api/admin/incidents` | Filterable paginated incidents (`status`, `targetId`, `type`, `from`, `to`, `limit`, `offset`) |
+| | `GET /api/admin/incidents/:id` | Incident details with chronological timeline, related checks, and notifications |
+| **Metrics** | `GET /api/admin/metrics/overview` | Aggregated `24h`/`7d`/`30d` metrics with optional previous-period comparison (`compare=true`) |
+| | `GET /api/admin/metrics/checks` | Cross-service check history query (`targetId`, `status`, `from`, `to`, `limit`, `offset`) |
+| **Integrations** | `GET /api/admin/integrations` | List stored + `.env` Discord webhooks, Telegram channels, and Discord Bot status (never returns raw secrets); delivery queue & history live in `/overview`, `/health`, and `/notifications/history` |
+| | `POST /api/admin/integrations` | Create encrypted Discord webhook or Telegram integration |
+| | `PATCH /api/admin/integrations/:id` | Update integration (write-only secrets; omitting preserves existing) |
+| | `DELETE /api/admin/integrations/:id` | Delete DB integration (`409` if assigned to an enabled target; `403` for `.env`) |
+| | `PUT /api/admin/integrations/:id/targets` | Atomically assign/unassign targets to an integration |
+| | `POST /api/admin/integrations/:id/test` | Send live test notification and record result |
+| | `PUT /api/admin/integrations/discord-bot` | Save Discord Bot settings/token (write-only) and live-reconnect |
+| | `POST /api/admin/integrations/discord-bot/reconnect` / `test` | Reconnect or verify Discord Bot status |
+| | `GET /api/admin/notifications/history` | Paginated alert and test delivery history |
+| **Settings** | `GET /api/admin/settings` | Runtime settings, `defaults`, and read-only restart-required environment info |
+| | `PATCH /api/admin/settings` | Update runtime settings (`app_settings`) and/or `defaults` (`config/targets.json`) immediately |
+| | `POST /api/admin/settings/prune` | Run immediate SQLite retention pruning |
+| | `POST /api/admin/system/restart` | Opt-in graceful shutdown (`MONITORA_ALLOW_ADMIN_RESTART=true` + `{ "confirm": true }`) |
+| **Diagnostics** | `GET /api/admin/logs` | Redacted operational logs from ring buffer & SQLite (`level`, `category`, `targetId`, `q`, `beforeId`) |
+| | `GET /api/admin/health` | Full process, SQLite, Scheduler, ConfigReloader, AlertDelivery, Discord Bot, and HTTP diagnostics |
+| **Real-Time** | `GET /api/admin/events` | Authenticated SSE stream (`connected`, `check.completed`, `incident.changed`, `alert.delivered`, `config.updated`, `monitoring.pause_changed`, `integration.updated`, `settings.updated`, `log.entry`) |

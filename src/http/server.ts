@@ -3,19 +3,34 @@ import { isIP } from "node:net";
 
 import type { Target } from "../config/schema.js";
 import type { StateStore } from "../monitoring/state-store.js";
+import { isAllowedAdminHost } from "../security/http-guards.js";
 import type { PersistenceRepository } from "../storage/repository.js";
+import type { AdminRouter } from "./admin-router.js";
 import {
   buildPublicIncidents,
   buildPublicLatencyPayload,
   buildPublicStatusPayload,
   isTargetPublic,
 } from "./public-status.js";
+import type { AdminSseHub } from "./sse-hub.js";
+import { serveStaticPanelRequest } from "./static-panel.js";
 import { renderStatusPageHtml, STATUS_PAGE_CSS, STATUS_PAGE_JS } from "./status-page.js";
+
+export interface HttpAdminServerOptions {
+  enabled: boolean;
+  router: AdminRouter;
+  panelDistDir: string;
+  extraAllowedHosts: string[];
+  sseHub: AdminSseHub;
+}
 
 export interface HttpStatusServerOptions {
   port: number;
   host: string;
   monitorName: string;
+  getMonitorName?: () => string;
+  isPublicStatusEnabled?: () => boolean;
+  admin?: HttpAdminServerOptions;
   getTargets: () => Target[];
   stateStore: StateStore;
   repository: PersistenceRepository;
@@ -213,12 +228,47 @@ export function startHttpStatusServer(options: HttpStatusServerOptions): Promise
   const statusCache = new BoundedTtlCache(cacheTtlMs, 2);
   const apiCache = new BoundedTtlCache(cacheTtlMs);
   const onError = options.onError ?? ((message: string) => console.error(message));
+  const resolveMonitorName = (): string => options.getMonitorName?.() ?? options.monitorName;
+  const isPublicEnabled = (): boolean => (options.isPublicStatusEnabled ? options.isPublicStatusEnabled() : true);
+  const adminEnabled = options.admin?.enabled === true;
 
   const server = createServer((req, res) => {
     const method = req.method ?? "GET";
     const isHead = method === "HEAD";
     const now = nowFn();
     const clientIp = resolveClientIp(req, trustProxy);
+
+    const rawUrl = req.url ?? "/";
+    if (rawUrl.length > MAX_URL_LENGTH) {
+      writeJson(res, 414, { error: "Request URI too long" }, isHead, { Connection: "close" });
+      return;
+    }
+
+    let requestUrl: URL;
+    try {
+      requestUrl = new URL(rawUrl, "http://localhost");
+    } catch {
+      writeJson(res, 400, { error: "Invalid request URL" }, isHead);
+      return;
+    }
+
+    const pathname = requestUrl.pathname;
+
+    if (pathname === "/api/admin" || pathname.startsWith("/api/admin/")) {
+      if (!adminEnabled || !options.admin) {
+        writeJson(res, 404, { error: "Not found" }, isHead);
+        return;
+      }
+      void options.admin.router.handleRequest(req, res, requestUrl, clientIp).catch((error) => {
+        const errorName = error instanceof Error ? error.name : "Error";
+        onError(`HTTP admin router error on ${pathnameForLog(pathname)}: ${errorName}`);
+        if (!res.headersSent) {
+          writeJson(res, 500, { error: "Internal server error", code: "INTERNAL_ERROR" }, isHead);
+        }
+      });
+      return;
+    }
+
     const rateCheck = rateLimiter.check(clientIp, now.getTime());
 
     if (!rateCheck.allowed) {
@@ -236,22 +286,37 @@ export function startHttpStatusServer(options: HttpStatusServerOptions): Promise
       return;
     }
 
-    const rawUrl = req.url ?? "/";
-    if (rawUrl.length > MAX_URL_LENGTH) {
-      writeJson(res, 414, { error: "Request URI too long" }, isHead, { Connection: "close" });
-      return;
-    }
-
-    let requestUrl: URL;
     try {
-      requestUrl = new URL(rawUrl, "http://localhost");
-    } catch {
-      writeJson(res, 400, { error: "Invalid request URL" }, isHead);
-      return;
-    }
+      if (pathname === "/admin" || pathname === "/admin/") {
+        if (!adminEnabled || !options.admin) {
+          writeJson(res, 404, { error: "Not found" }, isHead);
+          return;
+        }
+        if (!isAllowedAdminHost(req.headers.host, options.admin.extraAllowedHosts)) {
+          writeJson(res, 403, { error: "Forbidden host" }, isHead);
+          return;
+        }
+        res.writeHead(302, {
+          ...SECURITY_HEADERS,
+          Location: "/panel/",
+          "Cache-Control": "no-store",
+        });
+        res.end();
+        return;
+      }
 
-    try {
-      const pathname = requestUrl.pathname;
+      if (pathname === "/panel" || pathname.startsWith("/panel/")) {
+        if (!adminEnabled || !options.admin) {
+          writeJson(res, 404, { error: "Not found" }, isHead);
+          return;
+        }
+        if (!isAllowedAdminHost(req.headers.host, options.admin.extraAllowedHosts)) {
+          writeJson(res, 403, { error: "Forbidden host" }, isHead);
+          return;
+        }
+        serveStaticPanelRequest(req, res, pathname, options.admin.panelDistDir, isHead);
+        return;
+      }
 
       if (pathname === "/health") {
         const dbHealthy = options.repository.ping();
@@ -263,8 +328,27 @@ export function startHttpStatusServer(options: HttpStatusServerOptions): Promise
         return;
       }
 
+      if (!isPublicEnabled()) {
+        if (
+          pathname === "/" &&
+          adminEnabled &&
+          options.admin &&
+          isAllowedAdminHost(req.headers.host, options.admin.extraAllowedHosts)
+        ) {
+          res.writeHead(302, {
+            ...SECURITY_HEADERS,
+            Location: "/panel/",
+            "Cache-Control": "no-store",
+          });
+          res.end();
+          return;
+        }
+        writeJson(res, 404, { error: "Not found" }, isHead);
+        return;
+      }
+
       if (pathname === "/" || pathname === "/status") {
-        writeResponse(res, 200, "text/html; charset=utf-8", renderStatusPageHtml(options.monitorName), isHead, {
+        writeResponse(res, 200, "text/html; charset=utf-8", renderStatusPageHtml(resolveMonitorName()), isHead, {
           "Cache-Control": "no-cache",
         });
         return;
@@ -285,9 +369,10 @@ export function startHttpStatusServer(options: HttpStatusServerOptions): Promise
       }
 
       if (pathname === "/api/status") {
-        const payload = statusCache.getOrCompute("status", now.getTime(), () =>
+        const currentMonitorName = resolveMonitorName();
+        const payload = statusCache.getOrCompute(`status:${currentMonitorName}`, now.getTime(), () =>
           buildPublicStatusPayload(
-            options.monitorName,
+            currentMonitorName,
             options.getTargets(),
             options.stateStore,
             options.repository,
@@ -373,6 +458,7 @@ export function startHttpStatusServer(options: HttpStatusServerOptions): Promise
           apiCache.clear();
         },
         close(timeoutMs: number = 2000): Promise<void> {
+          options.admin?.sseHub.closeAll();
           return new Promise((resolveClose) => {
             const forceTimer = setTimeout(() => {
               server.closeAllConnections?.();

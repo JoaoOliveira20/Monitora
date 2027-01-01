@@ -216,7 +216,7 @@ test("Scenario 1 & 2: Clean startup, normal multi-type monitoring, SQLite persis
   });
 
   try {
-    assert.equal(openedDb.schemaVersion, 2);
+    assert.equal(openedDb.schemaVersion, 3);
 
     const healthBefore = await fetch(`http://127.0.0.1:${httpServer.port}/health`);
     assert.equal(healthBefore.status, 200);
@@ -1206,7 +1206,7 @@ test("Audit regressions: SQLite v1->v2 migration, /health 503 on DB error, HostM
   v1Db.close();
 
   const migrated = openSqliteDatabase(dbPath);
-  assert.equal(migrated.schemaVersion, 2);
+  assert.equal(migrated.schemaVersion, 3);
   const cols = migrated.db.prepare("PRAGMA table_info(pending_alert_deliveries)").all() as Array<{ name: string }>;
   assert.ok(cols.some((c) => c.name === "channel_name"));
 

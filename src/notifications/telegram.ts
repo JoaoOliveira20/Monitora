@@ -1,9 +1,13 @@
+import { performance } from "node:perf_hooks";
+
 import type { Target } from "../config/schema.js";
 import { describeFetchFailure } from "../monitoring/network-errors.js";
+import { validateTelegramCredentials } from "../security/ssrf.js";
 import type { AlertEvent } from "../types/index.js";
 import { formatDuration } from "../utils/format.js";
 import { redactSensitiveText, type NotifierResult } from "./types.js";
 
+const TELEGRAM_API_BASE_URL = "https://api.telegram.org";
 const TELEGRAM_TIMEOUT_MS = 10_000;
 const MAX_FIELD_LENGTH = 800;
 const MAX_TELEGRAM_MESSAGE_LENGTH = 4096;
@@ -12,11 +16,23 @@ const PERMANENT_HTTP_STATUSES = new Set([400, 401, 403, 404, 405]);
 const VALID_BOT_TOKEN_PATTERN = /^\d+:[A-Za-z0-9_-]{20,}$/;
 const VALID_CHAT_ID_PATTERN = /^(?:-?\d+|@[A-Za-z0-9_]{5,})$/;
 
+export interface TelegramCredentials {
+  botToken: string;
+  chatId: string;
+}
+
 export interface TelegramSendOptions {
   apiBaseUrl?: string;
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
   signal?: AbortSignal;
+  credentialsOverride?: TelegramCredentials;
+}
+
+export interface TelegramTestResult {
+  success: boolean;
+  durationMs: number;
+  error: string | null;
 }
 
 function escapeHtml(text: string): string {
@@ -159,52 +175,13 @@ function buildTelegramHtml(event: AlertEvent): string {
   }
 }
 
-export async function sendAlertToTelegram(
-  target: Target,
-  event: AlertEvent,
+async function postTelegramHtmlMessage(
+  botToken: string,
+  chatId: string,
+  htmlText: string,
   options: TelegramSendOptions = {}
 ): Promise<NotifierResult> {
-  if (!target.telegramBotTokenEnv || !target.telegramChatIdEnv) {
-    return {
-      success: false,
-      permanent: true,
-      error: `target "${target.id}" does not configure Telegram notification variables`,
-    };
-  }
-
-  const botToken = process.env[target.telegramBotTokenEnv];
-  if (!botToken) {
-    return {
-      success: false,
-      permanent: true,
-      error: `target "${target.id}" references environment variable "${target.telegramBotTokenEnv}" in "telegramBotTokenEnv", but it is not set`,
-    };
-  }
-  if (!VALID_BOT_TOKEN_PATTERN.test(botToken)) {
-    return {
-      success: false,
-      permanent: true,
-      error: `invalid Telegram bot token format configured in "${target.telegramBotTokenEnv}"`,
-    };
-  }
-
-  const chatId = process.env[target.telegramChatIdEnv];
-  if (!chatId) {
-    return {
-      success: false,
-      permanent: true,
-      error: `target "${target.id}" references environment variable "${target.telegramChatIdEnv}" in "telegramChatIdEnv", but it is not set`,
-    };
-  }
-  if (!VALID_CHAT_ID_PATTERN.test(chatId)) {
-    return {
-      success: false,
-      permanent: true,
-      error: `invalid Telegram chat ID format configured in "${target.telegramChatIdEnv}"`,
-    };
-  }
-
-  const baseUrl = (options.apiBaseUrl ?? "https://api.telegram.org").replace(/\/+$/, "");
+  const baseUrl = (options.apiBaseUrl ?? TELEGRAM_API_BASE_URL).replace(/\/+$/, "");
   const endpoint = `${baseUrl}/bot${botToken}/sendMessage`;
   const timeoutMs = options.timeoutMs ?? TELEGRAM_TIMEOUT_MS;
   const fetchFn = options.fetchImpl ?? fetch;
@@ -219,7 +196,7 @@ export async function sendAlertToTelegram(
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         chat_id: chatId,
-        text: formatTelegramMessage(event),
+        text: htmlText,
         parse_mode: "HTML",
         disable_web_page_preview: true,
       }),
@@ -257,4 +234,104 @@ export async function sendAlertToTelegram(
   } finally {
     clearTimeout(timeoutHandle);
   }
+}
+
+export async function sendAlertToTelegram(
+  target: Target,
+  event: AlertEvent,
+  options: TelegramSendOptions = {}
+): Promise<NotifierResult> {
+  let botToken: string;
+  let chatId: string;
+
+  if (options.credentialsOverride) {
+    botToken = options.credentialsOverride.botToken.trim();
+    chatId = options.credentialsOverride.chatId.trim();
+    const validation = validateTelegramCredentials(botToken, chatId);
+    if (!validation.ok) {
+      return {
+        success: false,
+        permanent: true,
+        error: validation.error,
+      };
+    }
+  } else {
+    if (!target.telegramBotTokenEnv || !target.telegramChatIdEnv) {
+      return {
+        success: false,
+        permanent: true,
+        error: `target "${target.id}" does not configure Telegram notification variables`,
+      };
+    }
+
+    const envBotToken = process.env[target.telegramBotTokenEnv];
+    if (!envBotToken) {
+      return {
+        success: false,
+        permanent: true,
+        error: `target "${target.id}" references environment variable "${target.telegramBotTokenEnv}" in "telegramBotTokenEnv", but it is not set`,
+      };
+    }
+    if (!VALID_BOT_TOKEN_PATTERN.test(envBotToken)) {
+      return {
+        success: false,
+        permanent: true,
+        error: `invalid Telegram bot token format configured in "${target.telegramBotTokenEnv}"`,
+      };
+    }
+
+    const envChatId = process.env[target.telegramChatIdEnv];
+    if (!envChatId) {
+      return {
+        success: false,
+        permanent: true,
+        error: `target "${target.id}" references environment variable "${target.telegramChatIdEnv}" in "telegramChatIdEnv", but it is not set`,
+      };
+    }
+    if (!VALID_CHAT_ID_PATTERN.test(envChatId)) {
+      return {
+        success: false,
+        permanent: true,
+        error: `invalid Telegram chat ID format configured in "${target.telegramChatIdEnv}"`,
+      };
+    }
+
+    botToken = envBotToken;
+    chatId = envChatId;
+  }
+
+  return postTelegramHtmlMessage(botToken, chatId, formatTelegramMessage(event), options);
+}
+
+export async function sendTestTelegramMessage(
+  botToken: string,
+  chatId: string,
+  monitorName: string,
+  options: TelegramSendOptions = {}
+): Promise<TelegramTestResult> {
+  const startedAt = performance.now();
+  const trimmedToken = botToken.trim();
+  const trimmedChatId = chatId.trim();
+  const validation = validateTelegramCredentials(trimmedToken, trimmedChatId);
+  if (!validation.ok) {
+    return {
+      success: false,
+      durationMs: Math.round(performance.now() - startedAt),
+      error: validation.error,
+    };
+  }
+
+  const timeStr = new Date().toISOString().replace("T", " ").slice(0, 19) + " UTC";
+  const htmlText = [
+    `🔔 <b>Monitora — Test Notification</b>`,
+    `<b>Monitor:</b> ${safeField(monitorName, 200)}`,
+    `<b>Sent at:</b> ${timeStr}`,
+  ].join("\n");
+
+  const result = await postTelegramHtmlMessage(trimmedToken, trimmedChatId, htmlText, options);
+  return {
+    success: result.success,
+    durationMs: Math.round(performance.now() - startedAt),
+    error: result.success ? null : redactSensitiveText(result.error ?? "failed to deliver Telegram test notification"),
+  };
 }

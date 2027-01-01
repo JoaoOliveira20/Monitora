@@ -59,6 +59,23 @@ Secrets **never** belong in `config/targets.json` or any versioned file:
 | `DISCORD_GUILD_ID` | No | — | If set, slash commands register immediately in that guild and `/pause`/`/resume` are restricted to that guild. If empty, commands register globally (up to ~1h propagation). |
 | `TELEGRAM_BOT_TOKEN` | If referenced | — | Optional Telegram Bot API token referenced by a target's `telegramBotTokenEnv`. |
 | `TELEGRAM_CHAT_ID` | If referenced | — | Optional Telegram target chat/channel ID referenced by a target's `telegramChatIdEnv`. |
+| `MONITORA_ADMIN_ENABLED` | No | `true` | Enables (`/panel/*`, `/api/admin/*`) or disables (`false` -> `404`) the Web Admin Panel and Admin API. |
+| `MONITORA_ADMIN_TOKEN` | No (recommended in prod) | Auto-generated in `data/.admin-token` | Master admin token (at least 24 characters) for `/api/admin/auth/login` and `Authorization: Bearer`. Required if `NODE_ENV=production` and `HTTP_TRUST_PROXY=true`. |
+| `MONITORA_SECRET_KEY` | No | Auto-generated in `data/.secret-key` | 64-hex-character (32-byte) AES-256-GCM master key used to encrypt Web Panel integration secrets in SQLite. |
+| `MONITORA_ALLOWED_HOSTS` | No | *(loopback only)* | Comma-separated additional `Host` header hostnames allowed to access `/panel/*` and `/api/admin/*` (anti-DNS-rebinding). |
+| `MONITORA_ALLOW_PRIVATE_TARGETS` | No | `false` | Set to `true` to allow monitoring RFC1918/loopback targets (cloud metadata ranges remain unconditionally blocked). |
+| `MONITORA_ALLOWED_PRIVATE_HOSTS` | No | `node-exporter` (in Compose) | Comma-separated exact private hostnames/IPs allowed without enabling blanket private-network targets. |
+| `MONITORA_ALLOWED_LOG_DIRS` | No | `./logs, /var/log/monitored` | Comma-separated absolute directories permitted for `type: "log"` targets. |
+| `MONITORA_ALLOW_ADMIN_RESTART` | No | `false` | Set to `true` to enable controlled graceful shutdown via `POST /api/admin/system/restart` (intended for Docker/systemd supervisors). |
+
+### Runtime vs. Restart-Required Settings
+
+Settings managed through the Web Panel (`/panel/settings`) are separated into four explicit tiers:
+
+1. **Runtime (applied immediately, no restart):** `monitorName`, `publicStatusEnabled`, `publicStatusTitle`, `historyRetentionDays`, `alertPreferences` (persisted in SQLite `app_settings`), `config/targets.json` `defaults` and `targets` (applied via atomic hot-reload), and global/target pause state.
+2. **Restart-required (bootstrap environment):** `HTTP_PORT`, `HTTP_HOST`, `HTTP_TRUST_PROXY`, `MONITORA_CONFIG_PATH`, `MONITORA_DB_PATH`, `NODE_ENV`, and security policy flags. Displayed read-only in the Web Panel with restart instructions.
+3. **Write-only secrets:** Discord Webhook URLs, Telegram tokens/chat IDs, Discord Bot token, and Admin Token. Encrypted at rest in SQLite or read from `.env` and never returned in API responses.
+4. **Internal (non-exposed):** Encryption keys, arbitrary process environment variables, and raw `urlEnv` values.
 
 ---
 
@@ -94,11 +111,12 @@ Top-level structure:
 | `failureThreshold` | No | Consecutive failures before transitioning `UP → DOWN` (applies to `http` and `host`). |
 | `recoveryThreshold` | No | Consecutive successes before transitioning `DOWN → UP` (applies to `http` and `host`). |
 | `cooldownSeconds` | No | Minimum interval between repeated alerts while an issue persists. For `log` targets, matches during cooldown are accumulated and flushed as a summary when the window expires. |
+| `integrationIds` | At least one channel | Array of SQLite-managed integration IDs created in the Web Panel (`/panel/integrations`), supporting Discord Webhooks and Telegram without editing `.env`. |
 | `discordWebhookEnv` | At least one channel | Name of the environment variable holding the Discord webhook URL. |
 | `telegramBotTokenEnv` | Pair with `telegramChatIdEnv` | Name of the environment variable holding the Telegram bot token. |
 | `telegramChatIdEnv` | Pair with `telegramBotTokenEnv` | Name of the environment variable holding the Telegram chat ID. |
 
-Every target must configure at least one notification channel (`discordWebhookEnv`, `telegramBotTokenEnv` + `telegramChatIdEnv`, or both).
+Every target must configure at least one notification channel (`integrationIds`, `discordWebhookEnv`, `telegramBotTokenEnv` + `telegramChatIdEnv`, or a combination of them).
 
 ### `type: "http"`
 

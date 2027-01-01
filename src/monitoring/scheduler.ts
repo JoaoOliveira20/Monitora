@@ -12,6 +12,36 @@ export interface SchedulerCallbacks {
   onCheckError?: (target: Target, error: unknown) => void;
 }
 
+export class SchedulerOperationError extends Error {
+  constructor(
+    message: string,
+    public readonly code: "CONFLICT" | "NOT_FOUND"
+  ) {
+    super(message);
+    this.name = "SchedulerOperationError";
+  }
+}
+
+export interface ImmediateCheckOptions {
+  dryRun?: boolean;
+  targetOverride?: Target;
+}
+
+export interface ImmediateCheckResult {
+  dryRun: boolean;
+  result: CheckResult;
+}
+
+export interface SchedulerDiagnostics {
+  status: "running" | "paused" | "stopped";
+  activeRunners: number;
+  inFlightChecks: number;
+  totalTargets: number;
+  enabledTargets: number;
+  globalPaused: boolean;
+  pausedTargets: number;
+}
+
 interface TargetRunner {
   target: Target;
   signature: string;
@@ -123,6 +153,67 @@ export class Scheduler {
     this.pausedTargetIds.delete(targetId);
     this.reconcileRunners();
     return true;
+  }
+
+  async triggerImmediateCheck(
+    targetId: string,
+    options: ImmediateCheckOptions = {}
+  ): Promise<ImmediateCheckResult> {
+    const target = options.targetOverride ?? this.targets.find((item) => item.id === targetId);
+    if (!target) {
+      throw new SchedulerOperationError(`Target "${targetId}" not found`, "NOT_FOUND");
+    }
+
+    if (this.inFlightByTarget.has(targetId)) {
+      throw new SchedulerOperationError(`A check is already in progress for target "${targetId}"`, "CONFLICT");
+    }
+
+    const effectiveDryRun =
+      Boolean(options.dryRun) || !target.enabled || this.isTargetPaused(targetId);
+
+    let capturedResult: CheckResult | undefined;
+    const checkPromise = (async () => {
+      const result = await this.checkTarget(target);
+      capturedResult = result;
+      if (!effectiveDryRun && target.enabled && !this.isTargetPaused(targetId)) {
+        this.callbacks.onResult?.(target, result);
+      }
+    })();
+
+    this.inFlightByTarget.set(targetId, checkPromise);
+    try {
+      await checkPromise;
+      return { dryRun: effectiveDryRun, result: capturedResult! };
+    } finally {
+      if (this.inFlightByTarget.get(targetId) === checkPromise) {
+        this.inFlightByTarget.delete(targetId);
+      }
+    }
+  }
+
+  getDiagnostics(): SchedulerDiagnostics {
+    let enabledTargets = 0;
+    for (const target of this.targets) {
+      if (target.enabled) {
+        enabledTargets += 1;
+      }
+    }
+
+    const status: SchedulerDiagnostics["status"] = !this.running
+      ? "stopped"
+      : this.allPaused
+        ? "paused"
+        : "running";
+
+    return {
+      status,
+      activeRunners: this.runners.size,
+      inFlightChecks: this.inFlightByTarget.size,
+      totalTargets: this.targets.length,
+      enabledTargets,
+      globalPaused: this.allPaused,
+      pausedTargets: this.pausedTargetIds.size,
+    };
   }
 
   async stop(timeoutMs?: number): Promise<void> {

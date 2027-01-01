@@ -29,6 +29,7 @@ interface TargetCommon {
   discordWebhookEnv?: string;
   telegramBotTokenEnv?: string;
   telegramChatIdEnv?: string;
+  integrationIds?: string[];
 }
 
 export interface HttpTarget extends TargetCommon {
@@ -142,6 +143,8 @@ function requireUrlString(value: string, context: string): string {
 const MAX_INTERVAL_SECONDS = 86_400;
 const MAX_TIMEOUT_MS = 60_000;
 const MAX_COOLDOWN_SECONDS = 604_800;
+const MAX_LOG_PATTERNS = 20;
+const MAX_LOG_PATTERN_LENGTH = 200;
 const ALLOWED_HTTP_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
 
 function requireBoundedPositiveInteger(value: unknown, max: number, context: string): number {
@@ -190,6 +193,26 @@ function optionalBoolean(value: unknown, fallback: boolean, context: string): bo
   return requireBoolean(value, context);
 }
 
+function optionalUniqueStringArray(value: unknown, context: string): string[] | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  if (!Array.isArray(value)) {
+    throw new ConfigValidationError(`${context} must be an array of non-empty strings`);
+  }
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (let index = 0; index < value.length; index++) {
+    const entry = requireString(value[index], `${context}[${index}]`).trim();
+    if (seen.has(entry)) {
+      throw new ConfigValidationError(`${context} contains duplicate entry "${entry}"`);
+    }
+    seen.add(entry);
+    result.push(entry);
+  }
+  return result;
+}
+
 function parseTargetCommon(
   record: JsonRecord,
   defaults: TargetDefaults,
@@ -199,6 +222,7 @@ function parseTargetCommon(
   const discordWebhookEnv = optionalString(record.discordWebhookEnv, `${context}.discordWebhookEnv`);
   const telegramBotTokenEnv = optionalString(record.telegramBotTokenEnv, `${context}.telegramBotTokenEnv`);
   const telegramChatIdEnv = optionalString(record.telegramChatIdEnv, `${context}.telegramChatIdEnv`);
+  const integrationIds = optionalUniqueStringArray(record.integrationIds, `${context}.integrationIds`);
 
   if ((telegramBotTokenEnv && !telegramChatIdEnv) || (!telegramBotTokenEnv && telegramChatIdEnv)) {
     throw new ConfigValidationError(
@@ -206,9 +230,10 @@ function parseTargetCommon(
     );
   }
 
-  if (!discordWebhookEnv && !telegramBotTokenEnv) {
+  const hasIntegrations = Boolean(integrationIds && integrationIds.length > 0);
+  if (!discordWebhookEnv && !telegramBotTokenEnv && !hasIntegrations) {
     throw new ConfigValidationError(
-      `${context} must define at least one notification channel ("discordWebhookEnv" or Telegram credentials)`
+      `${context} must define at least one notification channel ("discordWebhookEnv", Telegram credentials, or "integrationIds")`
     );
   }
 
@@ -249,6 +274,7 @@ function parseTargetCommon(
     discordWebhookEnv,
     telegramBotTokenEnv,
     telegramChatIdEnv,
+    integrationIds: hasIntegrations ? integrationIds : undefined,
   };
 }
 
@@ -281,7 +307,18 @@ function parseLogTarget(record: JsonRecord, common: TargetCommon, context: strin
   if (!Array.isArray(rawPatterns) || rawPatterns.length === 0) {
     throw new ConfigValidationError(`${context}.patterns must be a non-empty array of strings`);
   }
-  const patterns = rawPatterns.map((pattern, index) => requireString(pattern, `${context}.patterns[${index}]`));
+  if (rawPatterns.length > MAX_LOG_PATTERNS) {
+    throw new ConfigValidationError(`${context}.patterns must contain at most ${MAX_LOG_PATTERNS} patterns`);
+  }
+  const patterns = rawPatterns.map((pattern, index) => {
+    const parsed = requireString(pattern, `${context}.patterns[${index}]`);
+    if (parsed.length > MAX_LOG_PATTERN_LENGTH) {
+      throw new ConfigValidationError(
+        `${context}.patterns[${index}] must be at most ${MAX_LOG_PATTERN_LENGTH} characters`
+      );
+    }
+    return parsed;
+  });
 
   return { ...common, type: "log", path, patterns };
 }

@@ -1,7 +1,12 @@
 import { setTimeout as delay } from "node:timers/promises";
 
 import type { Target } from "../config/schema.js";
-import type { NotificationChannel } from "../notifications/channels.js";
+import type { IntegrationRegistry } from "../integrations/registry.js";
+import {
+  resolveDynamicNotificationChannel,
+  resolveNotificationChannelsForTarget,
+  type NotificationChannel,
+} from "../notifications/channels.js";
 import { redactSensitiveText, type NotifierResult } from "../notifications/types.js";
 import type { AlertEvent, AlertEventType } from "../types/index.js";
 import { isAbortError } from "../utils/format.js";
@@ -21,6 +26,23 @@ export interface PendingDelivery {
 
 export type DeliveryOutcome = "delivered" | "queued_for_retry" | "permanent_failure" | "deduplicated" | "aborted";
 
+export interface AlertDeliveryRecord {
+  targetId: string;
+  integrationId?: string;
+  channelName: string;
+  event: AlertEvent;
+  status: "delivered" | "queued_for_retry" | "permanent_failure";
+  error?: string;
+  attempts: number;
+  occurredAt: Date;
+}
+
+export interface AlertDeliveryDiagnostics {
+  pendingRetriesCount: number;
+  permanentFailureCooldownsCount: number;
+  pendingDeliveries: PendingDelivery[];
+}
+
 export interface AlertDeliveryOptions {
   maxAttempts?: number;
   baseDelayMs?: number;
@@ -29,6 +51,8 @@ export interface AlertDeliveryOptions {
   maxPendingRetryDelayMs?: number;
   maxDeliveredHistory?: number;
   permanentFailureCooldownMs?: number;
+  getPermanentFailureCooldownMs?: () => number;
+  integrationRegistry?: IntegrationRegistry;
   sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
   now?: () => Date;
   onError?: (targetId: string, message: string) => void;
@@ -41,6 +65,7 @@ export interface AlertDeliveryOptions {
     deliveredAt: Date,
     isFirstChannelDelivery: boolean
   ) => void;
+  onDeliveryRecorded?: (record: AlertDeliveryRecord) => void;
 }
 
 const DEFAULT_MAX_ATTEMPTS = 4;
@@ -91,18 +116,44 @@ function buildEventLockKey(event: AlertEvent, channelName?: string): string {
   );
 }
 
+const KNOWN_ALERT_EVENT_TYPES = new Set<string>([
+  "DOWN",
+  "RECOVERED",
+  "LOG_MATCH",
+  "HOST_THRESHOLD",
+  "CHECK_ERROR",
+  "CHECK_RECOVERED",
+  "SSL_ALERT",
+  "SSL_RECOVERED",
+]);
+
 function extractChannelFromDedupKey(dedupKey: string, knownChannelNames: Set<string>): string | undefined {
   const colonIdx = dedupKey.indexOf(":");
   if (colonIdx <= 0) {
     return undefined;
   }
-  const prefix = dedupKey.slice(0, colonIdx);
-  return knownChannelNames.has(prefix) ? prefix : undefined;
+  const firstSegment = dedupKey.slice(0, colonIdx);
+  if (knownChannelNames.has(firstSegment)) {
+    const remainder = dedupKey.slice(colonIdx + 1);
+    const parts = remainder.split(":");
+    if (parts.length >= 3 && KNOWN_ALERT_EVENT_TYPES.has(parts[parts.length - 2])) {
+      if (parts.length >= 4 && (firstSegment === "discord" || firstSegment === "telegram")) {
+        const dynamicPrefix = `${firstSegment}:${parts[0]}`;
+        if (parts[0] === "env" && parts.length >= 5) {
+          return `${firstSegment}:env:${parts[1]}`;
+        }
+        return dynamicPrefix;
+      }
+      return firstSegment;
+    }
+    return firstSegment;
+  }
+  return undefined;
 }
 
 function extractBaseEventKey(dedupKey: string, knownChannelNames: Set<string>): string {
   const channelPrefix = extractChannelFromDedupKey(dedupKey, knownChannelNames);
-  if (channelPrefix) {
+  if (channelPrefix && dedupKey.startsWith(`${channelPrefix}:`)) {
     return dedupKey.slice(channelPrefix.length + 1);
   }
   return dedupKey;
@@ -119,6 +170,8 @@ export class AlertDeliveryService {
   private readonly maxPendingRetryDelayMs: number;
   private readonly maxDeliveredHistory: number;
   private readonly permanentFailureCooldownMs: number;
+  private readonly getPermanentFailureCooldownMs?: () => number;
+  private readonly integrationRegistry?: IntegrationRegistry;
   private readonly sleepFn: (ms: number, signal: AbortSignal) => Promise<void>;
   private readonly nowFn: () => Date;
   private readonly onError?: (targetId: string, message: string) => void;
@@ -131,6 +184,7 @@ export class AlertDeliveryService {
     deliveredAt: Date,
     isFirstChannelDelivery: boolean
   ) => void;
+  private readonly onDeliveryRecorded?: (record: AlertDeliveryRecord) => void;
 
   private readonly activeLockKeys = new Set<string>();
   private readonly deliveredKeys = new Set<string>();
@@ -168,16 +222,37 @@ export class AlertDeliveryService {
     this.maxPendingRetryDelayMs = options.maxPendingRetryDelayMs ?? DEFAULT_MAX_PENDING_RETRY_DELAY_MS;
     this.maxDeliveredHistory = options.maxDeliveredHistory ?? DEFAULT_MAX_DELIVERED_HISTORY;
     this.permanentFailureCooldownMs = options.permanentFailureCooldownMs ?? DEFAULT_PERMANENT_FAILURE_COOLDOWN_MS;
+    this.getPermanentFailureCooldownMs = options.getPermanentFailureCooldownMs;
+    this.integrationRegistry = options.integrationRegistry;
     this.sleepFn = options.sleep ?? defaultSleep;
     this.nowFn = options.now ?? (() => new Date());
     this.onError = options.onError;
     this.onPendingChange = options.onPendingChange;
     this.onPendingDelete = options.onPendingDelete;
     this.onDelivered = options.onDelivered;
+    this.onDeliveryRecorded = options.onDeliveryRecorded;
   }
 
   getPendingDeliveries(): PendingDelivery[] {
     return [...this.pendingDeliveries.values()];
+  }
+
+  getDiagnostics(): AlertDeliveryDiagnostics {
+    const nowMs = this.nowFn().getTime();
+    let activeCooldowns = 0;
+    for (const [key, untilMs] of this.permanentFailureUntil.entries()) {
+      if (untilMs > nowMs) {
+        activeCooldowns += 1;
+      } else {
+        this.permanentFailureUntil.delete(key);
+      }
+    }
+
+    return {
+      pendingRetriesCount: this.pendingDeliveries.size,
+      permanentFailureCooldownsCount: activeCooldowns,
+      pendingDeliveries: this.getPendingDeliveries(),
+    };
   }
 
   hasDelivered(dedupKey: string): boolean {
@@ -189,19 +264,30 @@ export class AlertDeliveryService {
   }
 
   hasActiveOrPending(targetId: string, eventType: AlertEventType, target?: Target): boolean {
-    const applicable = target
-      ? this.channels.filter((channel) => channel.isConfiguredFor(target))
-      : this.channels;
-
-    if (applicable.length === 0) {
-      return false;
+    if (target) {
+      const applicable = this.resolveChannelsForTarget(target);
+      if (applicable.length === 0) {
+        return false;
+      }
+      return applicable.some((channel) => {
+        const channelTag = this.isMultiChannel || channel.integrationId !== undefined ? channel.name : undefined;
+        const lockKey = buildActiveLockKey(targetId, eventType, undefined, channelTag);
+        return this.activeLockKeys.has(lockKey) || this.pendingDeliveries.has(lockKey);
+      });
     }
 
-    return applicable.some((channel) => {
-      const channelTag = this.isMultiChannel ? channel.name : undefined;
-      const lockKey = buildActiveLockKey(targetId, eventType, undefined, channelTag);
-      return this.activeLockKeys.has(lockKey) || this.pendingDeliveries.has(lockKey);
-    });
+    const suffix = `${targetId}:${eventType}`;
+    for (const lockKey of this.activeLockKeys) {
+      if (lockKey === suffix || lockKey.endsWith(`:${suffix}`)) {
+        return true;
+      }
+    }
+    for (const lockKey of this.pendingDeliveries.keys()) {
+      if (lockKey === suffix || lockKey.endsWith(`:${suffix}`)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   async whenIdle(): Promise<void> {
@@ -244,12 +330,12 @@ export class AlertDeliveryService {
       return Promise.resolve("aborted");
     }
 
-    const applicableChannels = this.channels.filter((channel) => channel.isConfiguredFor(target));
+    const applicableChannels = this.resolveChannelsForTarget(target);
     if (applicableChannels.length === 0) {
       return Promise.resolve("permanent_failure");
     }
 
-    if (applicableChannels.length === 1 && !this.isMultiChannel) {
+    if (applicableChannels.length === 1 && !this.isMultiChannel && !applicableChannels[0].integrationId) {
       return this.deliverOnChannel(applicableChannels[0], undefined, target, event);
     }
 
@@ -307,7 +393,8 @@ export class AlertDeliveryService {
       }
 
       const channel = pending.channelName
-        ? this.channelByName.get(pending.channelName)
+        ? (this.channelByName.get(pending.channelName) ??
+          resolveDynamicNotificationChannel(pending.channelName, this.integrationRegistry))
         : this.channels[0];
 
       if (!channel || !channel.isConfiguredFor(target)) {
@@ -492,6 +579,15 @@ export class AlertDeliveryService {
             this.rememberBaseEventKey(baseKey);
           }
           this.onDelivered?.(dedupKey, target.id, event, deliveredAt, isFirstChannelDelivery);
+          this.onDeliveryRecorded?.({
+            targetId: target.id,
+            integrationId: channel.integrationId,
+            channelName: channel.name,
+            event,
+            status: "delivered",
+            attempts: previousAttempts + attemptsInBatch,
+            occurredAt: deliveredAt,
+          });
           if (isFirstChannelDelivery) {
             const sslCondition = event.type === "SSL_ALERT" ? event.metadata.condition : undefined;
             this.stateStore.recordAlertSent(target.id, deliveredAt, event.type, sslCondition);
@@ -502,11 +598,23 @@ export class AlertDeliveryService {
         lastError = redactSensitiveText(result.error ?? "failed to deliver notification");
 
         if (result.permanent) {
+          const failedAt = this.nowFn();
           this.removePending(lockKey);
-          if (this.permanentFailureCooldownMs > 0) {
-            this.permanentFailureUntil.set(lockKey, this.nowFn().getTime() + this.permanentFailureCooldownMs);
+          const effectiveCooldownMs = this.resolvePermanentFailureCooldownMs();
+          if (effectiveCooldownMs > 0) {
+            this.permanentFailureUntil.set(lockKey, failedAt.getTime() + effectiveCooldownMs);
           }
           this.onError?.(target.id, `[${channel.name}] permanent alert delivery failure: ${lastError}`);
+          this.onDeliveryRecorded?.({
+            targetId: target.id,
+            integrationId: channel.integrationId,
+            channelName: channel.name,
+            event,
+            status: "permanent_failure",
+            error: lastError,
+            attempts: previousAttempts + attemptsInBatch,
+            occurredAt: failedAt,
+          });
           return "permanent_failure";
         }
 
@@ -535,15 +643,43 @@ export class AlertDeliveryService {
       }
 
       const totalAttempts = previousAttempts + attemptsInBatch;
+      const queuedAt = this.nowFn();
       this.storePending(lockKey, dedupKey, target.id, channelTag, event, totalAttempts, lastError);
       this.onError?.(
         target.id,
         `[${channel.name}] alert delivery failed after ${attemptsInBatch} attempt(s), queued for retry: ${lastError}`
       );
+      this.onDeliveryRecorded?.({
+        targetId: target.id,
+        integrationId: channel.integrationId,
+        channelName: channel.name,
+        event,
+        status: "queued_for_retry",
+        error: lastError,
+        attempts: totalAttempts,
+        occurredAt: queuedAt,
+      });
       return "queued_for_retry";
     } finally {
       this.activeLockKeys.delete(lockKey);
     }
+  }
+
+  private resolveChannelsForTarget(target: Target): NotificationChannel[] {
+    if (!this.isMultiChannel && !this.integrationRegistry) {
+      return this.channels.filter((channel) => channel.isConfiguredFor(target));
+    }
+    return resolveNotificationChannelsForTarget(target, this.channels, this.integrationRegistry);
+  }
+
+  private resolvePermanentFailureCooldownMs(): number {
+    if (this.getPermanentFailureCooldownMs) {
+      const configured = this.getPermanentFailureCooldownMs();
+      if (Number.isFinite(configured) && configured >= 0) {
+        return configured;
+      }
+    }
+    return this.permanentFailureCooldownMs;
   }
 
   private removePending(lockKey: string): void {

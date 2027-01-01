@@ -3,6 +3,12 @@ import { performance } from "node:perf_hooks";
 import { connect, type PeerCertificate } from "node:tls";
 
 import type { SslTarget } from "../config/schema.js";
+import {
+  resolveAndValidateHostname,
+  validateTargetUrlPolicy,
+  type HostLookupFunction,
+  type SsrfPolicy,
+} from "../security/ssrf.js";
 import type { CheckResult, SslCheckMetadata } from "../types/index.js";
 
 export type SslCheckResult = CheckResult<SslCheckMetadata>;
@@ -11,9 +17,18 @@ export interface SslCheckOptions {
   ca?: string | Buffer | Array<string | Buffer>;
   now?: () => Date;
   signal?: AbortSignal;
+  ssrfPolicy?: SsrfPolicy;
+  lookupFn?: HostLookupFunction;
+  connectFn?: typeof connect;
 }
 
+export type SslMonitorOptions = SslCheckOptions;
+
 const MS_PER_DAY = 86_400_000;
+const HARD_BLOCK_ONLY_POLICY: SsrfPolicy = {
+  allowPrivateTargets: true,
+  allowedPrivateHosts: new Set<string>(),
+};
 
 function resolveHttpsUrl(target: SslTarget): URL {
   const raw = target.url ?? (target.urlEnv ? process.env[target.urlEnv] : undefined);
@@ -86,12 +101,18 @@ function formatCertificateEntity(entity: PeerCertificate["subject"] | undefined)
   return undefined;
 }
 
+function isDnsResolutionError(message: string): boolean {
+  return message.startsWith("Failed to resolve hostname") || message.includes("did not resolve to any IP");
+}
+
 function inspectTlsCertificate(
-  host: string,
+  pinnedHost: string,
+  originalHostname: string,
   port: number,
   timeoutMs: number,
   ca?: string | Buffer | Array<string | Buffer>,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  connectFn?: typeof connect
 ): Promise<{
   peerCert: PeerCertificate;
   authorized: boolean;
@@ -105,11 +126,12 @@ function inspectTlsCertificate(
 
   return new Promise((resolvePromise, rejectPromise) => {
     let settled = false;
+    const tlsConnect = connectFn ?? connect;
 
-    const socket = connect({
-      host,
+    const socket = tlsConnect({
+      host: pinnedHost,
       port,
-      servername: isIP(host) === 0 ? host : undefined,
+      servername: isIP(originalHostname) === 0 ? originalHostname : undefined,
       rejectUnauthorized: false,
       ca,
     });
@@ -223,12 +245,40 @@ export async function checkSslTarget(target: SslTarget, options: SslCheckOptions
     );
   }
 
-  const host = parsedUrl.hostname.replace(/^\[|\]$/g, "");
+  const effectivePolicy = options.ssrfPolicy ?? HARD_BLOCK_ONLY_POLICY;
+  const policyCheck = validateTargetUrlPolicy(parsedUrl.toString(), {
+    requireHttps: true,
+    policy: effectivePolicy,
+  });
+  if (!policyCheck.ok) {
+    return buildResult(false, policyCheck.error, { condition: "check_error" }, true);
+  }
+
+  const dnsCheck = await resolveAndValidateHostname(
+    policyCheck.url.hostname,
+    effectivePolicy,
+    options.lookupFn
+  );
+  if (!dnsCheck.ok) {
+    const errorMessage = isDnsResolutionError(dnsCheck.error) ? "DNS resolution failed" : dnsCheck.error;
+    return buildResult(false, errorMessage, { condition: "check_error" }, true);
+  }
+
+  const originalHostname = parsedUrl.hostname.replace(/^\[|\]$/g, "");
+  const pinnedIp = dnsCheck.addresses[0];
   const port = parsedUrl.port ? Number(parsedUrl.port) : 443;
 
   let tlsInfo: { peerCert: PeerCertificate; authorized: boolean; authorizationError?: string };
   try {
-    tlsInfo = await inspectTlsCertificate(host, port, target.timeoutMs, options.ca, options.signal);
+    tlsInfo = await inspectTlsCertificate(
+      pinnedIp,
+      originalHostname,
+      port,
+      target.timeoutMs,
+      options.ca,
+      options.signal,
+      options.connectFn
+    );
   } catch (error) {
     return buildResult(
       false,

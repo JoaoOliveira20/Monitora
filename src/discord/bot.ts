@@ -12,17 +12,26 @@ import { handleControlCommand, type MonitoringController } from "../commands/con
 import { buildStatusResponse, type StatusPauseInfo } from "../commands/status.js";
 import type { Target } from "../config/schema.js";
 import type { StateStore } from "../monitoring/state-store.js";
+import { redactSensitiveText } from "../security/redaction.js";
+
+export interface DiscordBotReadyInfo {
+  botTag: string;
+  guilds: Array<{ id: string; name: string }>;
+}
 
 export interface DiscordBotOptions {
   token: string;
   clientId: string;
   guildId?: string;
   monitorName: string;
+  getMonitorName?: () => string;
   targets?: Target[];
   getTargets?: () => Target[];
   stateStore: StateStore;
   controller?: MonitoringController;
   getPauseInfo?: () => StatusPauseInfo;
+  onReady?: (info: DiscordBotReadyInfo) => void;
+  onClientError?: (message: string) => void;
 }
 
 const STATUS_COMMAND = new SlashCommandBuilder()
@@ -84,8 +93,9 @@ async function handleBotInteraction(interaction: Interaction, options: DiscordBo
         return;
       }
       const targets = options.getTargets ? options.getTargets() : (options.targets ?? []);
+      const monitorName = options.getMonitorName ? options.getMonitorName() : options.monitorName;
       const response = buildStatusResponse(
-        options.monitorName,
+        monitorName,
         targets,
         options.stateStore,
         new Date(),
@@ -127,7 +137,7 @@ async function handleBotInteraction(interaction: Interaction, options: DiscordBo
       });
     }
   } catch (error) {
-    console.error(`failed to handle /${interaction.commandName} interaction: ${getErrorMessage(error)}`);
+    console.error(`failed to handle /${interaction.commandName} interaction: ${redactSensitiveText(getErrorMessage(error))}`);
     if (!interaction.replied && !interaction.deferred) {
       await interaction
         .reply({
@@ -140,9 +150,17 @@ async function handleBotInteraction(interaction: Interaction, options: DiscordBo
   }
 }
 
-function logConnectedGuilds(client: Client, guildIdConfigured: boolean): void {
+function logConnectedGuilds(
+  client: Client,
+  guildIdConfigured: boolean,
+  onReady?: (info: DiscordBotReadyInfo) => void
+): void {
   client.once("ready", (readyClient) => {
-    const guilds = [...readyClient.guilds.cache.values()].map((guild) => `${guild.name} (${guild.id})`);
+    const guildList = [...readyClient.guilds.cache.values()].map((guild) => ({
+      id: guild.id,
+      name: guild.name,
+    }));
+    const guilds = guildList.map((guild) => `${guild.name} (${guild.id})`);
     console.log(`Discord bot ready as ${readyClient.user.tag}`);
     console.log(`Connected to ${guilds.length} guild(s): ${guilds.join(", ") || "none"}`);
 
@@ -152,6 +170,11 @@ function logConnectedGuilds(client: Client, guildIdConfigured: boolean): void {
           "Set DISCORD_GUILD_ID to one of the guild IDs above to register them instantly instead."
       );
     }
+
+    onReady?.({
+      botTag: readyClient.user.tag,
+      guilds: guildList,
+    });
   });
 }
 
@@ -161,10 +184,12 @@ export async function startDiscordBot(options: DiscordBotOptions): Promise<Clien
 
   const client = new Client({ intents: [GatewayIntentBits.Guilds] });
   client.on("error", (error) => {
-    console.error(`Discord client error: ${getErrorMessage(error)}`);
+    const sanitized = redactSensitiveText(getErrorMessage(error));
+    console.error(`Discord client error: ${sanitized}`);
+    options.onClientError?.(sanitized);
   });
   client.on("interactionCreate", (interaction) => void handleBotInteraction(interaction, options));
-  logConnectedGuilds(client, options.guildId !== undefined);
+  logConnectedGuilds(client, options.guildId !== undefined, options.onReady);
 
   try {
     await client.login(options.token);

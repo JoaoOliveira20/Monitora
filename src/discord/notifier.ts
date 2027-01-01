@@ -1,11 +1,30 @@
+import { performance } from "node:perf_hooks";
+
 import { Colors, EmbedBuilder, WebhookClient } from "discord.js";
 
 import type { Target } from "../config/schema.js";
-import type { NotifierResult } from "../notifications/types.js";
+import { redactSensitiveText, type NotifierResult } from "../notifications/types.js";
+import { validateDiscordWebhookUrl } from "../security/ssrf.js";
 import type { AlertEvent } from "../types/index.js";
 import { formatDuration } from "../utils/format.js";
 
 export type { NotifierResult } from "../notifications/types.js";
+
+export interface DiscordWebhookPayload {
+  embeds: EmbedBuilder[];
+  allowedMentions: { parse: [] };
+}
+
+export interface DiscordSendOptions {
+  webhookUrlOverride?: string;
+  sendMessage?: (webhookUrl: string, payload: DiscordWebhookPayload) => Promise<void>;
+}
+
+export interface WebhookTestResult {
+  success: boolean;
+  durationMs: number;
+  error: string | null;
+}
 
 const MAX_EMBED_FIELD_LENGTH = 1024;
 const MAX_RETRY_AFTER_MS = 60_000;
@@ -282,16 +301,50 @@ function classifyDeliveryFailure(error: unknown): NotifierResult {
   };
 }
 
-export async function sendAlertToDiscord(target: Target, event: AlertEvent): Promise<NotifierResult> {
+export async function sendAlertToDiscord(
+  target: Target,
+  event: AlertEvent,
+  options: DiscordSendOptions = {}
+): Promise<NotifierResult> {
   let webhookUrl: string;
-  try {
-    webhookUrl = resolveWebhookUrl(target);
-  } catch (error) {
+  if (options.webhookUrlOverride !== undefined) {
+    webhookUrl = options.webhookUrlOverride;
+  } else {
+    try {
+      webhookUrl = resolveWebhookUrl(target);
+    } catch (error) {
+      return {
+        success: false,
+        permanent: true,
+        error: error instanceof Error ? error.message : String(error),
+      };
+    }
+  }
+
+  const validation = validateDiscordWebhookUrl(webhookUrl);
+  if (!validation.ok) {
     return {
       success: false,
       permanent: true,
-      error: error instanceof Error ? error.message : String(error),
+      error:
+        options.webhookUrlOverride !== undefined
+          ? validation.error
+          : `invalid Discord webhook URL configured in "${target.discordWebhookEnv}"`,
     };
+  }
+
+  const payload: DiscordWebhookPayload = {
+    embeds: [buildEmbed(event)],
+    allowedMentions: { parse: [] },
+  };
+
+  if (options.sendMessage) {
+    try {
+      await options.sendMessage(webhookUrl, payload);
+      return { success: true };
+    } catch (error) {
+      return classifyDeliveryFailure(error);
+    }
   }
 
   let client: WebhookClient;
@@ -301,18 +354,96 @@ export async function sendAlertToDiscord(target: Target, event: AlertEvent): Pro
     return {
       success: false,
       permanent: true,
-      error: `invalid Discord webhook URL configured in "${target.discordWebhookEnv}"`,
+      error:
+        options.webhookUrlOverride !== undefined
+          ? "invalid Discord webhook URL"
+          : `invalid Discord webhook URL configured in "${target.discordWebhookEnv}"`,
     };
   }
 
   try {
-    await client.send({
-      embeds: [buildEmbed(event)],
-      allowedMentions: { parse: [] },
-    });
+    await client.send(payload);
     return { success: true };
   } catch (error) {
     return classifyDeliveryFailure(error);
+  } finally {
+    client.destroy();
+  }
+}
+
+export async function sendTestDiscordWebhook(
+  webhookUrl: string,
+  monitorName: string,
+  options: DiscordSendOptions = {}
+): Promise<WebhookTestResult> {
+  const startedAt = performance.now();
+  const validation = validateDiscordWebhookUrl(webhookUrl);
+  if (!validation.ok) {
+    return {
+      success: false,
+      durationMs: Math.round(performance.now() - startedAt),
+      error: validation.error,
+    };
+  }
+
+  const now = new Date();
+  const embed = new EmbedBuilder()
+    .setTitle("🔔 Monitora — Test Notification")
+    .setColor(Colors.Green)
+    .setDescription("This is a test notification sent from the Monitora Web Panel.")
+    .addFields(
+      { name: "Monitor", value: truncateField(monitorName), inline: true },
+      { name: "Sent at", value: formatTime(now), inline: true }
+    );
+
+  const payload: DiscordWebhookPayload = {
+    embeds: [embed],
+    allowedMentions: { parse: [] },
+  };
+
+  if (options.sendMessage) {
+    try {
+      await options.sendMessage(webhookUrl, payload);
+      return {
+        success: true,
+        durationMs: Math.round(performance.now() - startedAt),
+        error: null,
+      };
+    } catch (error) {
+      const classified = classifyDeliveryFailure(error);
+      return {
+        success: false,
+        durationMs: Math.round(performance.now() - startedAt),
+        error: redactSensitiveText(classified.error ?? "failed to deliver Discord test notification"),
+      };
+    }
+  }
+
+  let client: WebhookClient;
+  try {
+    client = new WebhookClient({ url: webhookUrl }, { rest: { retries: 0 } });
+  } catch {
+    return {
+      success: false,
+      durationMs: Math.round(performance.now() - startedAt),
+      error: "invalid Discord webhook URL",
+    };
+  }
+
+  try {
+    await client.send(payload);
+    return {
+      success: true,
+      durationMs: Math.round(performance.now() - startedAt),
+      error: null,
+    };
+  } catch (error) {
+    const classified = classifyDeliveryFailure(error);
+    return {
+      success: false,
+      durationMs: Math.round(performance.now() - startedAt),
+      error: redactSensitiveText(classified.error ?? "failed to deliver Discord test notification"),
+    };
   } finally {
     client.destroy();
   }

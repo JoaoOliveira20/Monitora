@@ -28,6 +28,16 @@ COPY config/targets.example.json ./config/targets.example.json
 
 RUN npm run build
 
+FROM node:22.14-alpine AS web-build
+
+WORKDIR /app/web
+
+COPY web/package*.json ./
+RUN npm ci
+
+COPY web ./
+RUN npm run build
+
 FROM node:22.14-alpine AS production
 
 WORKDIR /app
@@ -35,12 +45,14 @@ WORKDIR /app
 ENV NODE_ENV=production
 ENV MONITORA_DB_PATH=/app/data/monitora.db
 ENV HTTP_HOST=0.0.0.0
+ENV MONITORA_ADMIN_ENABLED=true
 
 COPY package*.json ./
 RUN npm ci --omit=dev && npm cache clean --force
 
 COPY --from=build /app/dist ./dist
 COPY --from=build /app/config/targets.example.json ./config/targets.example.json
+COPY --from=web-build /app/web/dist ./web/dist
 
 RUN mkdir -p /app/data && chown -R node:node /app/data
 

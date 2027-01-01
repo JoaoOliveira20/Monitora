@@ -1,8 +1,15 @@
 import { performance } from "node:perf_hooks";
 
 import type { HostTarget } from "../config/schema.js";
+import { pinnedHttpRequest } from "../monitoring/http-pinned.js";
 import { describeFetchFailure } from "../monitoring/network-errors.js";
 import { findSample, findSamples, parsePrometheusText, type PrometheusSample } from "../monitoring/prometheus-parser.js";
+import {
+  resolveAndValidateHostname,
+  validateTargetUrlPolicy,
+  type HostLookupFunction,
+  type SsrfPolicy,
+} from "../security/ssrf.js";
 import type { CheckResult, HostCheckMetadata } from "../types/index.js";
 
 export type HostCheckResult = CheckResult<HostCheckMetadata>;
@@ -15,6 +22,18 @@ export interface CpuSnapshot {
 export interface HostMonitorOptions {
   initialSnapshots?: Map<string, CpuSnapshot>;
   onSnapshotChange?: (targetId: string, snapshot: CpuSnapshot) => void;
+  ssrfPolicy?: SsrfPolicy;
+  lookupFn?: HostLookupFunction;
+  fetchFn?: typeof fetch;
+}
+
+const HARD_BLOCK_ONLY_POLICY: SsrfPolicy = {
+  allowPrivateTargets: true,
+  allowedPrivateHosts: new Set<string>(),
+};
+
+function isDnsResolutionError(message: string): boolean {
+  return message.startsWith("Failed to resolve hostname") || message.includes("did not resolve to any IP");
 }
 
 function summarizeCpuSeconds(samples: PrometheusSample[]): CpuSnapshot | undefined {
@@ -142,10 +161,16 @@ function describeExceededThresholds(metadata: HostCheckMetadata, target: HostTar
 export class HostMonitor {
   private readonly previousCpuSnapshots: Map<string, CpuSnapshot>;
   private readonly onSnapshotChange?: (targetId: string, snapshot: CpuSnapshot) => void;
+  private readonly ssrfPolicy?: SsrfPolicy;
+  private readonly lookupFn?: HostLookupFunction;
+  private readonly fetchFn?: typeof fetch;
 
   constructor(options: HostMonitorOptions = {}) {
     this.previousCpuSnapshots = new Map(options.initialSnapshots);
     this.onSnapshotChange = options.onSnapshotChange;
+    this.ssrfPolicy = options.ssrfPolicy;
+    this.lookupFn = options.lookupFn;
+    this.fetchFn = options.fetchFn;
   }
 
   pruneTargets(activeIds: ReadonlySet<string>): void {
@@ -175,7 +200,25 @@ export class HostMonitor {
       metadata,
     });
 
-    const fetchResult = await this.fetchMetrics(target, signal);
+    const effectivePolicy = this.ssrfPolicy ?? HARD_BLOCK_ONLY_POLICY;
+    const policyCheck = validateTargetUrlPolicy(target.metricsUrl, { policy: effectivePolicy });
+    if (!policyCheck.ok) {
+      return buildResult(false, policyCheck.error, {}, true);
+    }
+
+    const dnsCheck = await resolveAndValidateHostname(
+      policyCheck.url.hostname,
+      effectivePolicy,
+      this.lookupFn
+    );
+    if (!dnsCheck.ok) {
+      const errorMessage = isDnsResolutionError(dnsCheck.error) ? "DNS resolution failed" : dnsCheck.error;
+      return buildResult(false, errorMessage, {}, true);
+    }
+
+    const fetchResult = this.fetchFn
+      ? await this.fetchMetricsWithFetch(target, this.fetchFn, signal)
+      : await this.fetchMetricsPinned(target, policyCheck.url, dnsCheck.addresses[0], signal);
     if (fetchResult.failureReason !== undefined) {
       return buildResult(false, fetchResult.failureReason, {}, true);
     }
@@ -215,8 +258,37 @@ export class HostMonitor {
     };
   }
 
-  private async fetchMetrics(
+  private async fetchMetricsPinned(
     target: HostTarget,
+    url: URL,
+    pinnedIp: string,
+    externalSignal?: AbortSignal
+  ): Promise<{ text: string; failureReason?: undefined } | { text?: undefined; failureReason: string }> {
+    try {
+      const response = await pinnedHttpRequest({
+        url,
+        method: "GET",
+        pinnedIp,
+        timeoutMs: target.timeoutMs,
+        signal: externalSignal,
+        maxResponseBytes: MAX_METRICS_BYTES,
+        readBody: true,
+      });
+      if (response.statusCode < 200 || response.statusCode >= 300) {
+        return { failureReason: `unexpected HTTP status ${response.statusCode}` };
+      }
+      return { text: response.bodyText ?? "" };
+    } catch (error) {
+      if (error instanceof Error && error.message === "METRICS_PAYLOAD_TOO_LARGE") {
+        return { failureReason: `metrics response exceeded ${MAX_METRICS_BYTES} byte limit` };
+      }
+      return { failureReason: describeFetchFailure(error, target.timeoutMs) };
+    }
+  }
+
+  private async fetchMetricsWithFetch(
+    target: HostTarget,
+    fetchFn: typeof fetch,
     externalSignal?: AbortSignal
   ): Promise<{ text: string; failureReason?: undefined } | { text?: undefined; failureReason: string }> {
     const controller = new AbortController();
@@ -224,7 +296,7 @@ export class HostMonitor {
     const signal = externalSignal ? AbortSignal.any([controller.signal, externalSignal]) : controller.signal;
 
     try {
-      const response = await fetch(target.metricsUrl, {
+      const response = await fetchFn(target.metricsUrl, {
         redirect: "manual",
         signal,
       });

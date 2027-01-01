@@ -110,11 +110,11 @@ test("openSqliteDatabase runs migrations idempotently and rejects corrupted data
     const dbPath = join(dir, "nested", "monitora.db");
 
     const first = openSqliteDatabase(dbPath);
-    assert.equal(first.schemaVersion, 2);
+    assert.equal(first.schemaVersion, 3);
     first.close();
 
     const reopened = openSqliteDatabase(dbPath);
-    assert.equal(reopened.schemaVersion, 2);
+    assert.equal(reopened.schemaVersion, 3);
     reopened.close();
 
     const corruptPath = join(dir, "corrupt.db");

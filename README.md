@@ -13,7 +13,7 @@
 ## Table of contents
 
 - [Overview](#overview)
-- [Public status page](#public-status-page)
+- [Web Control Panel & Public Status Page](#public-status-page)
 - [Features](#features)
 - [Architecture](#architecture)
 - [Tech stack](#tech-stack)
@@ -38,7 +38,10 @@ It is engineered for personal infrastructure, side projects, and small teams tha
 
 ## Public status page
 
-Monitora includes an optional, self-contained public status page powered by a read-only `node:http` API (`GET /`, `GET /api/status`, `GET /api/services/:id/latency`, `GET /api/incidents`). It displays overall system health, per-service 24h / 7d / 30d uptime metrics, 30-day daily availability bars, an interactive SVG response-latency chart, and sanitized incident history — with zero external CDNs and strict server-side sanitization so internal URLs, logs, errors, and tokens are never exposed.
+Monitora includes **two complementary web interfaces** served on the same `node:http` server:
+
+1. **Admin Web Control Panel (`/panel/`, with `/admin` redirecting to `/panel/`)**: A dark-first React + TypeScript + Tailwind CSS + shadcn/ui + Recharts observability console to visually manage services (`http`, `ssl`, `log`, `host`), inspect live incidents, analyze metrics & history, configure encrypted Discord/Telegram integrations and the Discord Bot, tune runtime settings, stream redacted operational logs via SSE, and inspect system health — without manually editing JSON or `.env` files. See [`docs/WEB_PANEL.md`](docs/WEB_PANEL.md).
+2. **Public Status Page (`/` and `/status`)**: An optional, self-contained read-only public status page (`GET /`, `GET /api/status`, `GET /api/services/:id/latency`, `GET /api/incidents`) displaying overall system health, per-service 24h / 7d / 30d uptime metrics, 30-day daily availability bars, an interactive SVG response-latency chart, and sanitized incident history — with zero external CDNs and strict server-side sanitization so internal URLs, logs, errors, and tokens are never exposed.
 
 ### Desktop view
 
@@ -158,9 +161,40 @@ The fastest way to start locally on **Windows, macOS, or Linux** (requires Node.
 git clone https://github.com/JoaoOliveira20/Monitora.git
 cd Monitora
 npm ci
+npm --prefix web ci
 npm run setup
-npm run dev
+npm run dev:all
 ```
+
+What `npm run dev:all` starts for you in one command:
+
+- **Backend API & Public Status Page:** `http://127.0.0.1:3000` (`http://127.0.0.1:3000/status`, defaulting `HTTP_PORT=3000` if unset).
+- **Web Admin Panel (Vite HMR):** `http://127.0.0.1:5173/panel/` (proxying `/api`, `/health`, `/status`, and SSE `/api/admin/events` to the backend).
+- For single-port production mode locally, run `npm run build:all` and `npm start`, then open `http://127.0.0.1:3000/panel/`.
+
+#### Logging into the Web Admin Panel (`/panel/`)
+
+Admin routes are protected even on `localhost`. On first boot without `MONITORA_ADMIN_TOKEN` in `.env`, Monitora automatically generates a 64-character token in `data/.admin-token`:
+
+- **Windows (PowerShell) — copy token to clipboard:**
+  ```powershell
+  (Get-Content data\.admin-token -Raw).Trim() | Set-Clipboard
+  ```
+  *(or display it in the terminal with `Get-Content data\.admin-token`)*
+- **macOS / Linux:**
+  ```bash
+  cat data/.admin-token
+  ```
+- **Docker Compose:**
+  ```bash
+  docker compose exec monitor cat /app/data/.admin-token
+  ```
+- **Or configure your own fixed token in `.env` (minimum 24 characters):**
+  ```env
+  MONITORA_ADMIN_TOKEN=replace-with-a-secret-token-with-at-least-24-chars
+  ```
+
+Paste the token on `http://127.0.0.1:5173/panel/` (or `http://127.0.0.1:3000/panel/` in single-port mode) and click **Entrar**. Your browser keeps an `HttpOnly` session cookie (8h sliding idle / 24h max).
 
 What `npm run setup` does for you automatically:
 
@@ -347,10 +381,14 @@ This section highlights the engineering work performed to evolve Monitora from a
 
 ## Documentation
 
+- [`docs/WEB_PANEL.md`](docs/WEB_PANEL.md) — Admin Web Control Panel modules, authentication, and real-time SSE updates
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — System architecture, module boundaries, and design decisions
-- [`docs/INSTALLATION.md`](docs/INSTALLATION.md) — Local and Docker Compose setup
-- [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md) — Environment variables, target schema, secrets workflow, and hot-reload
-- [`docs/API.md`](docs/API.md) — Public HTTP API endpoints, contracts, rate limits, and security guarantees
+- [`docs/INSTALLATION.md`](docs/INSTALLATION.md) — Local (`npm run dev:all` / `build:all`) and Docker Compose setup
+- [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md) — Environment variables, target schema, runtime vs. restart settings, and hot-reload
+- [`docs/INTEGRATIONS.md`](docs/INTEGRATIONS.md) — Discord Webhooks, Discord Bot, Telegram, encrypted secret storage, and alert delivery
+- [`docs/API.md`](docs/API.md) — Public read-only API and protected `/api/admin/*` + SSE contracts
+- [`docs/SECURITY.md`](docs/SECURITY.md) — Local auth, CSRF/Host/Origin guards, AES-256-GCM vault, SSRF DNS pinning, and log path sandboxing
+- [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md) — Local backend + frontend development workflow, structure, and verification commands
 - [`docs/OPERATIONS.md`](docs/OPERATIONS.md) — Graceful shutdown, backups, retention tuning, and troubleshooting
 - [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) — Reproducible Linux VPS + Docker + HTTPS reverse-proxy deployment guide
 - [`docs/TECHNICAL_AUDIT.md`](docs/TECHNICAL_AUDIT.md) — Independent multi-agent technical audit report, fixes, and residual risks

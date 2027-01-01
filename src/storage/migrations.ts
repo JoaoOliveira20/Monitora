@@ -133,6 +133,85 @@ export const DATABASE_MIGRATIONS: DatabaseMigration[] = [
       }
     },
   },
+  {
+    version: 3,
+    name: "web_platform_tables",
+    up(db: DatabaseSync): void {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS app_settings (
+          key TEXT PRIMARY KEY,
+          value_json TEXT NOT NULL,
+          updated_at INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS integrations (
+          id TEXT PRIMARY KEY,
+          type TEXT NOT NULL,
+          name TEXT NOT NULL,
+          enabled INTEGER NOT NULL DEFAULT 1,
+          config_json TEXT NOT NULL DEFAULT '{}',
+          secret_payload TEXT,
+          secret_hint TEXT,
+          last_tested_at INTEGER,
+          last_test_ok INTEGER,
+          last_test_error TEXT,
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_integrations_type
+          ON integrations (type);
+
+        CREATE TABLE IF NOT EXISTS notification_history (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          target_id TEXT,
+          integration_id TEXT,
+          channel_name TEXT NOT NULL,
+          event_type TEXT NOT NULL,
+          status TEXT NOT NULL,
+          message TEXT NOT NULL,
+          error TEXT,
+          attempts INTEGER NOT NULL DEFAULT 1,
+          created_at INTEGER NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_notification_history_created_at
+          ON notification_history (created_at DESC);
+
+        CREATE INDEX IF NOT EXISTS idx_notification_history_target_created
+          ON notification_history (target_id, created_at DESC);
+
+        CREATE TABLE IF NOT EXISTS operational_logs (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          timestamp INTEGER NOT NULL,
+          level TEXT NOT NULL,
+          category TEXT NOT NULL,
+          target_id TEXT,
+          message TEXT NOT NULL,
+          details_json TEXT
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_operational_logs_timestamp
+          ON operational_logs (timestamp DESC);
+
+        CREATE INDEX IF NOT EXISTS idx_operational_logs_level_cat_ts
+          ON operational_logs (level, category, timestamp DESC);
+
+        CREATE TABLE IF NOT EXISTS admin_audit_logs (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          occurred_at INTEGER NOT NULL,
+          action TEXT NOT NULL,
+          resource_id TEXT,
+          client_ip TEXT,
+          outcome TEXT NOT NULL,
+          detail TEXT
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_admin_audit_logs_occurred_at
+          ON admin_audit_logs (occurred_at DESC);
+      `);
+    },
+  },
 ];
 
 function readUserVersion(db: DatabaseSync): number {
